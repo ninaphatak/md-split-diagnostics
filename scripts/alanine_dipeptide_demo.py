@@ -26,7 +26,8 @@ def main() -> None:
     for name, t, e in zip(ds.feature_names, tau, ess, strict=True):
         print(f"  {name}: tau_int = {t:7.1f} frames, effective samples = {e:8.0f}")
 
-    gap = int(np.ceil(3 * tau.max()))
+    # validate_split asks for 3 tau_int; 4 leaves a margin, since tau_int is an estimate.
+    gap = int(np.ceil(4 * tau.max()))
     splits = {
         "random frames": random_split(ds.n_frames, 0.2, seed=0),
         "blocked, no gap": blocked_split(ds.n_frames, 0.2, gap=0, traj_ids=ds.traj_ids),

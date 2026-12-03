@@ -31,7 +31,7 @@ from md_split_diagnostics import blocked_split, integrated_autocorrelation_time,
 X = np.load("features.npy")          # shape (n_frames, n_features), in time order
 
 tau = integrated_autocorrelation_time(X)          # per feature, in frames
-train_idx, test_idx = blocked_split(len(X), test_frac=0.2, gap=3 * tau.max())
+train_idx, test_idx = blocked_split(len(X), test_frac=0.2, gap=4 * tau.max())
 
 report = validate_split(X, train_idx, test_idx)
 print(report)
@@ -39,9 +39,18 @@ if not report.passed:
     print(report.limiting_feature, report.reason)
 ```
 
+`validate_split` asks for 3 correlation times between train and test; a gap of
+4 leaves a margin, since the correlation time is itself an estimate.
+
 For several trajectories, concatenate them and pass `traj_ids`, an integer
 label per frame. Every function then keeps lags, gaps and neighbourhoods inside
 one trajectory.
+
+Bad input fails loudly: NaN or infinite values, interleaved trajectories and
+out-of-range indices raise a `ValueError` that says how to fix them. A result
+that may not be trustworthy, such as a correlation time estimated from a
+trajectory shorter than 50 correlation times, comes with a
+`DiagnosticWarning`.
 
 ## Example: alanine dipeptide
 
@@ -51,18 +60,18 @@ alanine dipeptide data set from [mdshare](https://markovmodel.github.io/mdshare/
 
 ```text
 750000 frames in 3 trajectories
-  sin_phi: tau_int =   809.9 frames, effective samples =      463
-  cos_phi: tau_int =     3.4 frames, effective samples =   111499
-  sin_psi: tau_int =    25.3 frames, effective samples =    14803
-  cos_psi: tau_int =    77.1 frames, effective samples =     4864
+  sin_phi: tau_int =   809.7 frames, effective samples =      463
+  cos_phi: tau_int =    65.1 frames, effective samples =     5763
+  sin_psi: tau_int =    30.6 frames, effective samples =    12273
+  cos_psi: tau_int =   103.0 frames, effective samples =     3642
 
 --- random frames ---
-Split FAILED: 100.0% of test frames have a train frame within 2428 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 809.9 frames)
+Split FAILED: 100.0% of test frames have a train frame within 2425 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 808.8 frames)
 
 --- blocked, no gap ---
-Split FAILED: 4.9% of test frames have a train frame within 2428 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 809.9 frames)
+Split FAILED: 4.9% of test frames have a train frame within 2443 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 814.7 frames)
 
---- blocked, gap = 2430 frames ---
+--- blocked, gap = 3239 frames ---
 Split PASSED: no leakage or distribution shift found
 ```
 
@@ -78,11 +87,37 @@ pip install -e ".[examples]"
 python scripts/alanine_dipeptide_demo.py
 ```
 
+## Example notebook
+
+[`examples/01_check_your_split.ipynb`](examples/01_check_your_split.ipynb)
+walks through the same data, then trains models on a controlled example where
+the truth is known.
+
+- **The random split misleads.** It reports R² = 0.79 for a model that scores
+  0.40 on a new trajectory.
+- **The blocked split is right.** It predicts the new-trajectory score.
+- **Error bars.** On the real data, the honest standard error of a test score
+  is ten times the naive one.
+
+## Validation
+
+[`docs/validation.md`](docs/validation.md) compares the estimators with exact
+results and with emcee and pymbar, and cites the methods. In brief:
+
+- **Correlation time.** On processes where the answer is known exactly, the
+  correlation time is within about 2% of it, and it agrees with pymbar and
+  emcee.
+- **Uncertainty.** It predicts the spread of a sample mean to within 2%.
+- **Distribution-shift check.** The check in `validate_split` never flagged a
+  stationary split in the tests. It is conservative, so with slow features it
+  can miss moderate shifts. The uncorrected KS test flags 73-99% of stationary
+  splits.
+
 ## What it provides
 
 | Function | What it does |
 | --- | --- |
-| `integrated_autocorrelation_time(x, traj_ids)` | Correlation time per feature, in frames, with Sokal's automatic windowing. |
+| `integrated_autocorrelation_time(x, traj_ids, method)` | Correlation time per feature, in frames. Geyer's initial monotone sequence estimator by default; `method="sokal"` for Sokal's automatic window. |
 | `effective_sample_size(x, traj_ids)` | Number of independent samples per feature, `n / (2 * tau_int)`. |
 | `drift_test(x, traj_ids)` | KS test between the first and second half of each trajectory. |
 | `random_split(n_frames, test_frac, seed)` | Frame-level shuffle; the leaky baseline. |
@@ -94,6 +129,7 @@ python scripts/alanine_dipeptide_demo.py
 | `dihedrals_to_features(angles, names)` | Turn angles into sin/cos pairs so the wraparound at pi disappears. |
 | `load_alanine_dipeptide(data_dir)` | Download and load the demo data set (needs the `examples` extra). |
 | `Dataset(X, feature_names, traj_ids)` | Container for a feature matrix, its feature names and a trajectory id per frame. |
+| `DiagnosticWarning` | Warning class for results that may not be trustworthy; make it an error with `warnings.simplefilter("error", DiagnosticWarning)`. |
 
 ## How `validate_split` decides
 
@@ -108,6 +144,11 @@ A split passes when both checks pass.
    p-value far too small, so the test uses effective sample sizes
    `n / (2 * tau_int)` instead of frame counts. The split fails if any feature
    has `p < alpha / n_features` (`alpha` defaults to 0.05).
+
+Here `tau_int` is estimated from pairs of frames in the same set (train with
+train, test with test), each set centred on its own mean. A shift between
+train and test then shows up as a shift, rather than as a long correlation
+time that would hide it.
 
 ## Reading the results
 
@@ -124,8 +165,14 @@ A split passes when both checks pass.
   and the variance of a mean is `var(x) * 2 * tau_int / n`.
 - Frames of one trajectory must be contiguous and in time order.
 - Estimating `tau_int` needs trajectories much longer than `tau_int` itself (a
-  common rule of thumb is 50 times longer). A process slower than your
-  trajectory cannot be detected from that trajectory.
+  common rule of thumb is 50 times longer); a `DiagnosticWarning` says when
+  that fails. A process slower than your trajectory cannot be detected from
+  that trajectory.
+- Version 0.1.0 used Sokal's window by default. It can miss a slow process
+  that carries little of the variance, so Geyer's estimator is now the default
+  (see [validation](docs/validation.md#2-two-time-scales-why-geyer-is-the-default)).
+- The distribution-shift check is conservative; a pass on a slow feature means
+  no evidence of a shift, not proof there is none.
 - With several trajectories, each is centred on the mean of all the data, so
   trajectories stuck in different states show up as a long correlation time.
 - The p-values from `drift_test` and `split_test` treat frames as independent.
@@ -146,7 +193,7 @@ A Claude skill for this package is in
 ```bash
 git clone https://github.com/ninaphatak/md-split-diagnostics
 cd md-split-diagnostics
-pip install -e ".[dev]"
+pip install -e ".[dev,validation]"   # validation: emcee and pymbar, for the reference tests
 pytest
 ruff check .
 ```

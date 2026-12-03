@@ -25,7 +25,7 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 1. Load the features into a `Dataset`, with one `traj_ids` value per trajectory. Never let frames from different trajectories be treated as neighbours.
 2. Run `integrated_autocorrelation_time(ds.X, ds.traj_ids)` and `effective_sample_size(ds.X, ds.traj_ids)`. Report the slowest feature and how few independent samples the data holds.
 3. Run `drift_test(ds.X, ds.traj_ids)`. A large KS statistic on a feature means its distribution changes within trajectories, so any time-blocked test set will differ from train on that feature.
-4. Build the split the user plans to use, and a `blocked_split(ds.n_frames, test_frac, gap=3 * tau.max(), traj_ids=ds.traj_ids)` to compare it with.
+4. Build the split the user plans to use, and a `blocked_split(ds.n_frames, test_frac, gap=4 * tau.max(), traj_ids=ds.traj_ids)` to compare it with.
 5. Run `validate_split(ds.X, train_idx, test_idx, ds.traj_ids, ds.feature_names)` on each and print the report.
 6. Report, for each split, whether it passed, the limiting feature and the reason. If a blocked split fails on leakage, recommend the gap that `report.window` implies.
 
@@ -46,7 +46,9 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 
 ## Limitations
 
-- tau_int is only trustworthy when each trajectory is much longer than tau_int (about 50 times). A process slower than the trajectory cannot be detected from it.
+- tau_int is only trustworthy when each trajectory is much longer than tau_int (about 50 times). A process slower than the trajectory cannot be detected from it. The package raises a `DiagnosticWarning` when this fails; pass it on to the user and call tau_int a lower bound.
+- Bad input (NaN, interleaved `traj_ids`, out-of-range indices) raises `ValueError` with a fix in the message; relay the fix rather than working around it.
+- The distribution-shift check in `validate_split` is conservative: with slow features it can miss moderate shifts. A pass means "no evidence of a shift". See docs/validation.md.
 - `blocked_split` always puts the test block at the end of each trajectory.
 - p-values from `split_test` and `drift_test` treat frames as independent and are too small on correlated data; treat them as relative. `validate_split` corrects for this.
 - No command-line entry point; use the Python API.

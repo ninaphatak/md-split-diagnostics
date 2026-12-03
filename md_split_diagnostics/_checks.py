@@ -9,7 +9,18 @@ from __future__ import annotations
 
 import numpy as np
 
-__all__ = ["DiagnosticWarning", "as_index_array", "as_traj_ids", "check_finite"]
+__all__ = [
+    "DiagnosticWarning",
+    "as_index_array",
+    "as_traj_ids",
+    "check_finite",
+    "list_some",
+    "runs",
+]
+
+# Integer-valued floats are exact up to 2**53; beyond that, distinct labels or
+# indices can round to the same integer.
+_EXACT_FLOAT_INT = 2.0**53
 
 
 class DiagnosticWarning(UserWarning):
@@ -21,25 +32,51 @@ class DiagnosticWarning(UserWarning):
     """
 
 
+def list_some(items, limit: int = 10) -> str:
+    """``[a, b, c]``, or the first ``limit`` items and how many more there are."""
+    items = list(items)
+    shown = ", ".join(str(i) for i in items[:limit])
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return f"[{shown}]{more}"
+
+
+def _as_whole_numbers(arr: np.ndarray, name: str, what: str) -> np.ndarray:
+    """Return a numeric array of whole numbers as int64, or raise."""
+    if arr.dtype == bool or not np.issubdtype(arr.dtype, np.number):
+        raise ValueError(f"{name} must be {what}, got an array of dtype {arr.dtype}")
+    if np.issubdtype(arr.dtype, np.integer):
+        if arr.size and np.issubdtype(arr.dtype, np.unsignedinteger):
+            if arr.max() > np.iinfo(np.int64).max:
+                raise ValueError(f"{name} has values too large for {what}: max {arr.max()}")
+        return arr.astype(np.int64)
+    if np.issubdtype(arr.dtype, np.complexfloating):
+        raise ValueError(f"{name} must be {what}, got complex values")
+    bad = ~np.isfinite(arr) | (np.abs(arr) >= _EXACT_FLOAT_INT) | (arr != np.round(arr))
+    if bad.any():
+        example = arr.ravel()[np.flatnonzero(bad.ravel())[0]]
+        raise ValueError(
+            f"{name} must be {what}, but it holds {int(bad.sum())} value(s) that are not "
+            f"whole numbers, e.g. {example!r}"
+        )
+    return arr.astype(np.int64)
+
+
 def as_traj_ids(traj_ids: np.ndarray | None, n_frames: int) -> np.ndarray:
     """Return ``traj_ids`` as an int array, checking shape and contiguity.
 
     ``None`` means a single trajectory. Each trajectory must occupy one
-    contiguous run of frames: ``[0, 0, 1, 1]`` is fine, ``[0, 1, 0, 1]`` is
-    not, because frames of trajectory 0 would then be treated as neighbours
-    of frames of trajectory 1.
+    contiguous run of frames, in time order: ``[0, 0, 1, 1]`` and
+    ``[1, 1, 0, 0]`` are fine, ``[0, 1, 0, 1]`` is not, because frames of
+    trajectory 0 would then be treated as neighbours of frames of trajectory 1.
     """
     if traj_ids is None:
-        return np.zeros(n_frames, dtype=int)
+        return np.zeros(n_frames, dtype=np.int64)
     traj_ids = np.asarray(traj_ids)
     if traj_ids.shape != (n_frames,):
         raise ValueError(f"traj_ids must have shape ({n_frames},), got {traj_ids.shape}")
-    if traj_ids.size and not np.issubdtype(traj_ids.dtype, np.integer):
-        if not np.issubdtype(traj_ids.dtype, np.number) or np.any(traj_ids != np.round(traj_ids)):
-            raise ValueError(f"traj_ids must be integer labels, got dtype {traj_ids.dtype}")
-        traj_ids = traj_ids.astype(int)
+    traj_ids = _as_whole_numbers(traj_ids, "traj_ids", "integer trajectory labels")
     if traj_ids.size > 1:
-        run_starts = np.flatnonzero(np.diff(traj_ids) != 0) + 1
+        run_starts = np.flatnonzero(traj_ids[1:] != traj_ids[:-1]) + 1
         labels = traj_ids[np.concatenate([[0], run_starts])]
         if len(np.unique(labels)) != len(labels):
             seen: set = set()
@@ -53,6 +90,14 @@ def as_traj_ids(traj_ids: np.ndarray | None, n_frames: int) -> np.ndarray:
     return traj_ids
 
 
+def runs(traj_ids: np.ndarray) -> list[slice]:
+    """The contiguous run of frames of each trajectory, in order of appearance."""
+    n = len(traj_ids)
+    cuts = np.flatnonzero(traj_ids[1:] != traj_ids[:-1]) + 1
+    bounds = np.concatenate([[0], cuts, [n]]).astype(int)
+    return [slice(int(a), int(b)) for a, b in zip(bounds[:-1], bounds[1:], strict=True)]
+
+
 def check_finite(x: np.ndarray) -> None:
     """Raise if ``x`` (2-D, frames x features) holds NaN or infinity."""
     bad = ~np.isfinite(x)
@@ -61,9 +106,9 @@ def check_finite(x: np.ndarray) -> None:
         first_row = int(np.flatnonzero(bad.any(axis=1))[0])
         raise ValueError(
             f"x contains {int(bad.sum())} NaN or infinite value(s), in feature column(s) "
-            f"{cols.tolist()[:10]} (first at frame {first_row}). Remove or fill those "
-            "frames first; dropping frames from the middle of a trajectory breaks the "
-            "time spacing, so prefer splitting the trajectory at the gap."
+            f"{list_some(cols.tolist())} (first at frame {first_row}). Remove or fill "
+            "those frames first; dropping frames from the middle of a trajectory breaks "
+            "the time spacing, so prefer splitting the trajectory at the gap."
         )
 
 
@@ -75,11 +120,10 @@ def as_index_array(idx: np.ndarray, n_frames: int, name: str) -> np.ndarray:
             f"{name} must be integer frame indices, not a boolean mask; "
             f"use np.flatnonzero(mask)"
         )
-    if arr.size and not np.issubdtype(arr.dtype, np.integer):
-        if not np.issubdtype(arr.dtype, np.number) or np.any(arr != np.round(arr)):
-            raise ValueError(f"{name} must be integer frame indices, got dtype {arr.dtype}")
-    arr = arr.astype(int).ravel()
-    if arr.size and (arr.min() < 0 or arr.max() >= n_frames):
+    if arr.size == 0:
+        return np.zeros(0, dtype=np.int64)
+    arr = _as_whole_numbers(arr, name, "integer frame indices").ravel()
+    if arr.min() < 0 or arr.max() >= n_frames:
         raise ValueError(
             f"{name} must lie in [0, {n_frames}), got values from {arr.min()} to {arr.max()}"
         )

@@ -2,9 +2,11 @@ import numpy as np
 import pytest
 from conftest import ar1, ar1_tau_int
 
+from md_split_diagnostics._checks import runs
 from md_split_diagnostics.diagnostics import (
     DiagnosticWarning,
-    _pooled_autocovariance,
+    _autocovariance,
+    _centre,
     effective_sample_size,
     integrated_autocorrelation_time,
 )
@@ -45,10 +47,13 @@ def test_trajectories_at_different_levels_look_slow():
 
 def test_autocovariance_does_not_cross_trajectory_boundary():
     x = np.array([[1.0], [3.0], [-2.0], [-2.0]])  # mean 0
-    one_traj = _pooled_autocovariance(x, np.zeros(4, dtype=int))
-    two_traj = _pooled_autocovariance(x, np.array([0, 0, 1, 1]))
+    centred = _centre(x, np.zeros(4, dtype=int))
+    one_traj, one_pairs = _autocovariance(centred, runs(np.zeros(4, dtype=int)))
+    two_traj, two_pairs = _autocovariance(centred, runs(np.array([0, 0, 1, 1])))
     # Lag 1: 1*3 + 3*(-2) + (-2)*(-2) in one trajectory; the 3*(-2) pair
-    # straddles the boundary and must be dropped with two.
+    # straddles the boundary and must be dropped with two. Every lag is
+    # divided by the 4 frames.
+    assert one_pairs[1] == 3 and two_pairs[1] == 2
     assert one_traj[1, 0] == pytest.approx((3 - 6 + 4) / 4)
     assert two_traj[1, 0] == pytest.approx((3 + 4) / 4)
     assert two_traj.shape == (2, 1)
@@ -66,7 +71,7 @@ def test_tau_rejects_bad_input():
     with pytest.raises(ValueError, match="at least 2"):
         integrated_autocorrelation_time(np.array([1.0]))
     with pytest.raises(ValueError, match="c must be positive"):
-        integrated_autocorrelation_time(np.arange(10.0), c=0)
+        integrated_autocorrelation_time(np.arange(10.0), c=0, method="sokal")
     with pytest.raises(ValueError, match="traj_ids"):
         integrated_autocorrelation_time(np.arange(10.0), traj_ids=np.zeros(9, dtype=int))
 

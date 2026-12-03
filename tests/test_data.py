@@ -56,5 +56,5 @@ def test_dihedrals_to_features_removes_wraparound():
 
 
 def test_dataset_rejects_non_contiguous_traj_ids():
-    with pytest.raises(ValueError, match="non-decreasing"):
+    with pytest.raises(ValueError, match="contiguous"):
         Dataset(np.zeros((3, 1)), ["f0"], np.array([0, 1, 0]))

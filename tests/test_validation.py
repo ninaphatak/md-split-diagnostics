@@ -17,6 +17,7 @@ import pytest
 from conftest import ar1, ar1_tau_int
 
 from md_split_diagnostics import (
+    DiagnosticWarning,
     blocked_split,
     integrated_autocorrelation_time,
     split_test,
@@ -38,12 +39,14 @@ def two_timescale(n: int, seed: int) -> tuple[np.ndarray, float]:
 
 
 @pytest.mark.parametrize("phi", [0.5, 0.9, 0.99])
-def test_mean_estimate_over_repeats_is_within_5_percent_of_exact(phi):
-    # 20 independent trajectories, each 2000 tau_int long.
+def test_mean_estimate_over_repeats_is_close_to_exact(phi):
+    # 20 independent trajectories, each 2000 tau_int long. Over 30 seeds the
+    # mean of the 20 estimates was always within 6% of the exact value, so 8%
+    # does not depend on the seed chosen here.
     n = int(2000 * ar1_tau_int(phi))
     x = ar1(phi, n, n_features=20, seed=2)
     tau = integrated_autocorrelation_time(x)
-    assert tau.mean() == pytest.approx(ar1_tau_int(phi), rel=0.05)
+    assert tau.mean() == pytest.approx(ar1_tau_int(phi), rel=0.08)
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
@@ -61,9 +64,13 @@ def test_sokal_window_misses_a_slow_process_with_little_variance():
     exact = 0.9 * ar1_tau_int(0.5) + 0.1 * ar1_tau_int(0.995)
     x = fast + slow
     geyer = integrated_autocorrelation_time(x)[0]
-    sokal = integrated_autocorrelation_time(x, method="sokal")[0]
+    sokal = integrated_autocorrelation_time(x, method="sokal", check_blocks=False)[0]
     assert geyer == pytest.approx(exact, rel=0.15)
     assert sokal < exact / 4
+    # The block-average cross-check catches the early stop and says so.
+    with pytest.warns(DiagnosticWarning, match="averaging over blocks"):
+        checked = integrated_autocorrelation_time(x, method="sokal")[0]
+    assert checked == pytest.approx(exact, rel=0.35)
 
 
 def test_many_short_trajectories_pool_to_the_exact_value():
@@ -93,17 +100,20 @@ def test_sokal_method_agrees_with_emcee(phi):
     # emcee also uses Sokal's window, but with c applied to 1 + 2 * sum rho(k),
     # twice our convention, so c=5 there is c=10 here.
     reference = emcee.autocorr.integrated_time(x, c=5, quiet=True)[0] / 2
-    ours = integrated_autocorrelation_time(x, method="sokal", c=10)[0]
+    ours = integrated_autocorrelation_time(x, c=10, method="sokal", check_blocks=False)[0]
     assert ours == pytest.approx(reference, rel=0.01)
 
 
-@pytest.mark.parametrize("phi", [0.5, 0.9, 0.99])
-def test_agrees_with_pymbar(phi):
+@pytest.mark.parametrize("phi, rel", [(0.5, 0.05), (0.9, 0.05), (0.99, 0.15)])
+def test_agrees_with_pymbar(phi, rel):
     timeseries = pytest.importorskip("pymbar.timeseries")
     x = ar1(phi, 200_000, seed=3)[:, 0]
     # pymbar's statistical inefficiency g = 1 + 2 * sum rho(k) = 2 * tau_int.
+    # pymbar stops its sum at the first negative rho(k), Geyer at the first
+    # negative pair, so single series differ by noise in where each stops:
+    # over 30 seeds, at most 2%, 4% and 12% for phi = 0.5, 0.9 and 0.99.
     reference = timeseries.statistical_inefficiency(x, fft=False) / 2
-    assert integrated_autocorrelation_time(x)[0] == pytest.approx(reference, rel=0.03)
+    assert integrated_autocorrelation_time(x)[0] == pytest.approx(reference, rel=rel)
 
 
 @pytest.fixture(scope="module")

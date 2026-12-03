@@ -15,7 +15,7 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 
 ## Inputs
 
-- A feature matrix `X` of shape `(n_frames, n_features)`, feature names, and an integer `traj_ids` array with one value per frame. Frames of one trajectory must be contiguous and in time order (`traj_ids` non-decreasing). Wrap them in `Dataset(X, feature_names, traj_ids)`.
+- A feature matrix `X` of shape `(n_frames, n_features)`, feature names, and an integer `traj_ids` array with one value per frame. Frames of one trajectory must be contiguous and in time order (one run of frames per label). Wrap them in `Dataset(X, feature_names, traj_ids)`.
 - For a single trajectory saved as `.npy` or `.csv`, use `load_features(path)`.
 - Pass dihedral angles (radians) through `dihedrals_to_features(angles, names)` first, to remove the ±π wraparound.
 - `load_alanine_dipeptide()` gives a demo dataset (mdshare, 3 × 250 ns).
@@ -25,7 +25,7 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 1. Load the features into a `Dataset`, with one `traj_ids` value per trajectory. Never let frames from different trajectories be treated as neighbours.
 2. Run `integrated_autocorrelation_time(ds.X, ds.traj_ids)` and `effective_sample_size(ds.X, ds.traj_ids)`. Report the slowest feature and how few independent samples the data holds.
 3. Run `drift_test(ds.X, ds.traj_ids)`. A large KS statistic on a feature means its distribution changes within trajectories, so any time-blocked test set will differ from train on that feature.
-4. Build the split the user plans to use, and a `blocked_split(ds.n_frames, test_frac, gap=4 * tau.max(), traj_ids=ds.traj_ids)` to compare it with.
+4. Build the split the user plans to use, and a `blocked_split(ds.n_frames, test_frac, gap=4 * np.nanmax(tau), traj_ids=ds.traj_ids)` to compare it with (`np.nanmax` skips features that never vary).
 5. Run `validate_split(ds.X, train_idx, test_idx, ds.traj_ids, ds.feature_names)` on each and print the report.
 6. Report, for each split, whether it passed, the limiting feature and the reason. If a blocked split fails on leakage, recommend the gap that `report.window` implies.
 
@@ -34,7 +34,7 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 - Splits: `(train_idx, test_idx)`, sorted integer index arrays.
 - `integrated_autocorrelation_time`: tau_int per feature, in frames (0.5 for uncorrelated data, NaN for a constant feature).
 - `effective_sample_size`: `n / (2 * tau_int)` per feature.
-- `validate_split`: a `SplitReport` with `passed`, `limiting_feature`, `reason`, `tau_int`, `window`, `adjacent_fraction`, `ks_statistic` and `ks_pvalue`. `print(report)` gives a table.
+- `validate_split`: a `SplitReport` with `passed`, `limiting_feature`, `reason`, `tau_int`, `window`, `adjacent_fraction`, `ks_statistic`, `ks_pvalue` and `autocorrelation_pvalue` (only features with a small `autocorrelation_pvalue` can set the leakage window). `print(report)` gives a table.
 - `split_test`: dict with `ks_statistic`, `ks_pvalue` (per feature) and `adjacent_fraction` (float in [0, 1]).
 - `drift_test`: `(statistic, pvalue)`, per feature.
 
@@ -46,7 +46,8 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 
 ## Limitations
 
-- tau_int is only trustworthy when each trajectory is much longer than tau_int (about 50 times). A process slower than the trajectory cannot be detected from it. The package raises a `DiagnosticWarning` when this fails; pass it on to the user and call tau_int a lower bound.
+- tau_int is only trustworthy when the trajectories are much longer than tau_int. The package raises a `DiagnosticWarning` when more than 2% of the frames lie within one tau_int of the start of their trajectory (for one trajectory, shorter than 50 tau_int); pass it on to the user and call tau_int a lower bound. A process slower than the trajectories cannot be detected from them.
+- A `DiagnosticWarning` about block averaging means the autocorrelation oscillates (for example, frames resolve vibrations) and the block-average tau_int was used; mention it.
 - Bad input (NaN, interleaved `traj_ids`, out-of-range indices) raises `ValueError` with a fix in the message; relay the fix rather than working around it.
 - The distribution-shift check in `validate_split` is conservative: with slow features it can miss moderate shifts. A pass means "no evidence of a shift". See docs/validation.md.
 - `blocked_split` always puts the test block at the end of each trajectory.

@@ -56,9 +56,9 @@ def test_contiguous_but_unsorted_trajectory_labels_are_accepted():
 
 
 def test_non_integer_trajectory_labels_are_rejected():
-    with pytest.raises(ValueError, match="integer labels"):
+    with pytest.raises(ValueError, match="integer trajectory labels"):
         integrated_autocorrelation_time(X, np.full(1000, 0.5))
-    with pytest.raises(ValueError, match="integer labels"):
+    with pytest.raises(ValueError, match="integer trajectory labels"):
         integrated_autocorrelation_time(X, np.array(["a"] * 1000))
     # Whole-number floats, e.g. read from a CSV, are fine.
     integrated_autocorrelation_time(X, np.zeros(1000))

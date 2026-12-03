@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import numbers
+
 import numpy as np
 
-from ._checks import as_traj_ids
+from ._checks import as_traj_ids, runs
 
 __all__ = ["blocked_split", "random_split"]
 
@@ -12,6 +14,14 @@ __all__ = ["blocked_split", "random_split"]
 def _check_test_frac(test_frac: float) -> None:
     if not 0 < test_frac < 1:
         raise ValueError(f"test_frac must be between 0 and 1, got {test_frac}")
+
+
+def _check_n_frames(n_frames) -> int:
+    if isinstance(n_frames, bool) or not isinstance(n_frames, numbers.Integral):
+        raise ValueError(f"n_frames must be an integer, got {n_frames!r}")
+    if n_frames < 2:
+        raise ValueError(f"need at least 2 frames to split, got {n_frames}")
+    return int(n_frames)
 
 
 def random_split(
@@ -25,15 +35,15 @@ def random_split(
     has a train frame as an immediate neighbour.
     """
     _check_test_frac(test_frac)
-    if n_frames < 2:
-        raise ValueError(f"need at least 2 frames to split, got {n_frames}")
+    n_frames = _check_n_frames(n_frames)
+    n_test = int(round(n_frames * test_frac))
+    if not 0 < n_test < n_frames:
+        raise ValueError(
+            f"test_frac={test_frac} of {n_frames} frames leaves an empty train or test set"
+        )
     rng = np.random.default_rng(seed)
     frames = rng.permutation(n_frames)
-    n_test = int(round(n_frames * test_frac))
-    test_idx = np.sort(frames[:n_test])
-    train_idx = np.sort(frames[n_test:])
-
-    return train_idx, test_idx
+    return np.sort(frames[n_test:]), np.sort(frames[:n_test])
 
 
 def blocked_split(
@@ -50,6 +60,12 @@ def blocked_split(
     way, so the test set takes about ``test_frac`` of every trajectory.
     """
     _check_test_frac(test_frac)
+    n_frames = _check_n_frames(n_frames)
+    if not np.isfinite(gap):
+        raise ValueError(
+            f"gap must be a finite number of frames, got {gap}. If you computed it from "
+            "tau_int, use np.nanmax(tau): a feature that never varies has tau_int = NaN."
+        )
     if gap < 0:
         raise ValueError(f"gap must be >= 0, got {gap}")
 
@@ -57,14 +73,12 @@ def blocked_split(
 
     train_indices = []
     test_indices = []
+    for run in runs(traj_ids):
+        train_idx, test_idx = _blocked_one(run.stop - run.start, test_frac, gap)
+        train_indices.append(train_idx + run.start)
+        test_indices.append(test_idx + run.start)
 
-    for trajectory in np.unique(traj_ids):
-        rows = np.flatnonzero(traj_ids == trajectory)
-        train_idx, test_idx = _blocked_one(len(rows), test_frac, gap)
-        train_indices.append(train_idx + rows[0])
-        test_indices.append(test_idx + rows[0])
-
-    return np.concatenate(train_indices), np.concatenate(test_indices)
+    return np.sort(np.concatenate(train_indices)), np.sort(np.concatenate(test_indices))
 
 
 def _blocked_one(

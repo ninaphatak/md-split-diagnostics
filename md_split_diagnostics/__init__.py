@@ -13,7 +13,7 @@ from .diagnostics import (
 )
 from .splits import blocked_split, random_split
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Dataset",

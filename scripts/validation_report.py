@@ -1,34 +1,34 @@
-"""Regenerate the numbers in docs/validation.md.
+"""Regenerate the tables in docs/validation.md.
 
     pip install -e ".[validation]"
     python scripts/validation_report.py
 
-Takes about a minute. Every number comes from synthetic data with a known
+Takes a few minutes. Every number comes from synthetic data with a known
 answer, so the results do not depend on any downloaded data set.
 """
 
+import logging
+import sys
 import warnings
+from pathlib import Path
 
 import numpy as np
-from scipy.signal import lfilter
 
-from md_split_diagnostics import (
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
+from conftest import ar1, ar1_tau_int, ar2, ar2_tau_int  # noqa: E402
+
+from md_split_diagnostics import (  # noqa: E402
+    DiagnosticWarning,
     blocked_split,
     integrated_autocorrelation_time,
+    random_split,
     split_test,
     validate_split,
 )
 
 
-def ar1(phi, n, n_features=1, seed=0):
-    rng = np.random.default_rng(seed)
-    eps = rng.standard_normal((n, n_features)) * np.sqrt(1 - phi**2)
-    eps[0] = rng.standard_normal(n_features)
-    return lfilter([1.0], [1.0, -phi], eps, axis=0)
-
-
-def ar1_tau(phi):
-    return (1 + phi) / (2 * (1 - phi))
+def tau(x, **kwargs):
+    return integrated_autocorrelation_time(x, **kwargs)
 
 
 def mean_sd(values):
@@ -40,13 +40,13 @@ def single_timescale():
     from pymbar import timeseries
 
     print("### Single time scale: AR(1), 20 repeats of 2000 tau_int each\n")
-    print("| phi | exact | geyer (default) | sokal, c=5 | pymbar | emcee |")
+    print("| phi | exact | default (Geyer) | Sokal's window, c=5 | pymbar | emcee |")
     print("| --- | --- | --- | --- | --- | --- |")
     for phi in (0.5, 0.9, 0.99):
-        n = int(2000 * ar1_tau(phi))
+        n = int(2000 * ar1_tau_int(phi))
         x = ar1(phi, n, n_features=20, seed=2)
-        geyer = integrated_autocorrelation_time(x)
-        sokal = integrated_autocorrelation_time(x, method="sokal")
+        geyer = tau(x)
+        sokal = tau(x, method="sokal", check_blocks=False)
         pymbar = [timeseries.statistical_inefficiency(x[:, j], fft=False) / 2 for j in range(20)]
         emc = [emcee.autocorr.integrated_time(x[:, j], quiet=True)[0] / 2 for j in range(20)]
         print(
@@ -56,21 +56,53 @@ def single_timescale():
     print()
 
 
+def ar1_tau(phi):
+    return ar1_tau_int(phi)
+
+
 def two_timescales():
     print("### Two time scales: fast AR(1) (tau 1.5) plus a slow one, 1,000,000 frames\n")
-    print("| slow tau | slow share of variance | exact | geyer (default) | sokal, c=5 |")
-    print("| --- | --- | --- | --- | --- |")
+    print(
+        "| slow tau | slow share of variance | exact | default (Geyer) "
+        "| Sokal's window alone | Sokal + block check |"
+    )
+    print("| --- | --- | --- | --- | --- | --- |")
     for slow_phi, slow_w in ((0.98, 0.3), (0.995, 0.1), (0.999, 0.5)):
         exact = (1 - slow_w) * ar1_tau(0.5) + slow_w * ar1_tau(slow_phi)
-        geyer, sokal = [], []
+        geyer, sokal, checked = [], [], []
         for seed in range(3):
             fast = np.sqrt(1 - slow_w) * ar1(0.5, 1_000_000, seed=seed)
             slow = np.sqrt(slow_w) * ar1(slow_phi, 1_000_000, seed=seed + 1000)
-            geyer.append(integrated_autocorrelation_time(fast + slow)[0])
-            sokal.append(integrated_autocorrelation_time(fast + slow, method="sokal")[0])
+            geyer.append(tau(fast + slow)[0])
+            sokal.append(tau(fast + slow, method="sokal", check_blocks=False)[0])
+            checked.append(tau(fast + slow, method="sokal")[0])
         print(
             f"| {ar1_tau(slow_phi):.1f} | {slow_w:.0%} | {exact:.1f} | {mean_sd(geyer)} "
-            f"| {mean_sd(sokal)} |"
+            f"| {mean_sd(sokal)} | {mean_sd(checked)} |"
+        )
+    print()
+
+
+def oscillation():
+    print(
+        "### Oscillating fast motion: a vibration (AR(2), period 10 frames) plus a slow "
+        "AR(1), 200,000 frames\n"
+    )
+    print("| vibration damping r | slow tau | slow share | exact | Geyer's sum alone | default |")
+    print("| --- | --- | --- | --- | --- | --- |")
+    for r, slow_phi, slow_w in ((0.9, 0.995, 0.1), (0.9, 0.98, 0.3), (0.7, 0.995, 0.1)):
+        a1, a2 = 2 * r * np.cos(2 * np.pi / 10), -(r**2)
+        exact = (1 - slow_w) * ar2_tau_int(a1, a2) + slow_w * ar1_tau(slow_phi)
+        raw, default = [], []
+        for seed in range(3):
+            x = np.sqrt(1 - slow_w) * ar2(a1, a2, 200_000, seed=seed) + np.sqrt(slow_w) * ar1(
+                slow_phi, 200_000, seed=seed + 1000
+            )
+            raw.append(tau(x, check_blocks=False)[0])
+            default.append(tau(x)[0])
+        print(
+            f"| {r} | {ar1_tau(slow_phi):.1f} | {slow_w:.0%} | {exact:.1f} | {mean_sd(raw)} "
+            f"| {mean_sd(default)} |"
         )
     print()
 
@@ -79,7 +111,7 @@ def variance_of_mean():
     phi, n, repeats = 0.9, 5000, 2000
     x = ar1(phi, n, n_features=repeats, seed=7)
     observed = x.mean(axis=0).var()
-    predicted = np.mean(x.var(axis=0) * 2 * integrated_autocorrelation_time(x) / n)
+    predicted = np.mean(x.var(axis=0) * 2 * tau(x) / n)
     naive = np.mean(x.var(axis=0) / n)
     print("### Variance of the mean: AR(1), tau 9.5, 2000 repeats of 5000 frames\n")
     print("| | variance of the sample mean |")
@@ -118,9 +150,55 @@ def shift_check():
     print()
 
 
+def sparse_sets():
+    n, repeats = 50_000, 100
+    print(
+        "### Sets that use every 10th frame: AR(1) with tau 99.5, 50,000 frames, "
+        "100 repeats\n"
+    )
+    print("| split | test block shifted by | share failed |")
+    print("| --- | --- | --- |")
+    train, test = np.arange(0, 40_000, 10), np.arange(41_000, n, 10)
+    for shift in (0.0, 1.0):
+        failed = 0
+        for s in range(repeats):
+            x = ar1(0.99, n, seed=3000 + s)
+            x[41_000:] += shift
+            failed += not validate_split(x, train, test).passed
+        print(f"| blocked, 10 tau_int gap | {shift} SD | {failed / repeats:.0%} |")
+    failed = 0
+    frames = np.arange(0, n, 10)
+    for s in range(repeats):
+        is_test = np.random.default_rng(s).random(frames.size) < 0.2
+        failed += not validate_split(
+            ar1(0.99, n, seed=4000 + s), frames[~is_test], frames[is_test]
+        ).passed
+    print(f"| random over the same frames | 0.0 SD | {failed / repeats:.0%} |")
+    print()
+
+
+def independent_frames():
+    print("### Random splits of independent frames: share failed over 200 repeats\n")
+    print("| frames | features | failed | of which on leakage |")
+    print("| --- | --- | --- | --- |")
+    for n, p in ((1000, 1), (1000, 10), (1000, 50), (2000, 50), (5000, 50)):
+        failed = leak = 0
+        for s in range(200):
+            x = np.random.default_rng(10_000 + s).normal(size=(n, p))
+            report = validate_split(x, *random_split(n, 0.2, seed=20_000 + s))
+            failed += not report.passed
+            leak += report.adjacent_fraction > 0
+        print(f"| {n} | {p} | {failed / 200:.1%} | {leak / 200:.1%} |")
+    print()
+
+
 if __name__ == "__main__":
-    warnings.simplefilter("ignore")
+    warnings.simplefilter("ignore", DiagnosticWarning)
+    logging.disable(logging.CRITICAL)
     single_timescale()
     two_timescales()
+    oscillation()
     variance_of_mean()
     shift_check()
+    sparse_sets()
+    independent_frames()

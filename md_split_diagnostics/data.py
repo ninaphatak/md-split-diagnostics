@@ -13,6 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._checks import as_traj_ids
+
 ALANINE_FILE = "alanine-dipeptide-3x250ns-backbone-dihedrals.npz"
 ALANINE_DT_PS = 1.0  # frame spacing of the mdshare alanine dipeptide data
 
@@ -27,15 +29,13 @@ class Dataset:
 
     def __post_init__(self):
         self.X = np.asarray(self.X, dtype=float)
-        self.traj_ids = np.asarray(self.traj_ids, dtype=int)
         if self.X.ndim != 2:
             raise ValueError(f"X must be 2-D, got shape {self.X.shape}")
         if len(self.feature_names) != self.X.shape[1]:
             raise ValueError("feature_names length does not match X.shape[1]")
-        if self.traj_ids.shape != (self.X.shape[0],):
-            raise ValueError("traj_ids must have one entry per frame")
-        if np.any(np.diff(self.traj_ids) < 0):
-            raise ValueError("traj_ids must be non-decreasing (trajectories contiguous)")
+        # Same rules as every diagnostic: whole-number labels, one contiguous
+        # run of frames per trajectory.
+        self.traj_ids = as_traj_ids(self.traj_ids, self.X.shape[0])
 
     @property
     def n_frames(self) -> int:

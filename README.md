@@ -31,7 +31,7 @@ from md_split_diagnostics import blocked_split, integrated_autocorrelation_time,
 X = np.load("features.npy")          # shape (n_frames, n_features), in time order
 
 tau = integrated_autocorrelation_time(X)          # per feature, in frames
-train_idx, test_idx = blocked_split(len(X), test_frac=0.2, gap=4 * tau.max())
+train_idx, test_idx = blocked_split(len(X), test_frac=0.2, gap=4 * np.nanmax(tau))
 
 report = validate_split(X, train_idx, test_idx)
 print(report)
@@ -41,16 +41,18 @@ if not report.passed:
 
 `validate_split` asks for 3 correlation times between train and test; a gap of
 4 leaves a margin, since the correlation time is itself an estimate.
+`np.nanmax` skips features that never vary, whose `tau_int` is NaN.
 
 For several trajectories, concatenate them and pass `traj_ids`, an integer
 label per frame. Every function then keeps lags, gaps and neighbourhoods inside
 one trajectory.
 
-Bad input fails loudly: NaN or infinite values, interleaved trajectories and
-out-of-range indices raise a `ValueError` that says how to fix them. A result
-that may not be trustworthy, such as a correlation time estimated from a
-trajectory shorter than 50 correlation times, comes with a
-`DiagnosticWarning`.
+Bad input fails loudly: NaN or infinite values, interleaved trajectories,
+fractional or out-of-range indices raise a `ValueError` that says how to fix
+them. A result that may not be trustworthy comes with a `DiagnosticWarning`:
+for example, a correlation time from trajectories too short to measure it
+(more than 2% of the frames within one correlation time of the start of their
+trajectory; for one trajectory, shorter than 50 correlation times).
 
 ## Example: alanine dipeptide
 
@@ -66,10 +68,10 @@ alanine dipeptide data set from [mdshare](https://markovmodel.github.io/mdshare/
   cos_psi: tau_int =   103.0 frames, effective samples =     3642
 
 --- random frames ---
-Split FAILED: 100.0% of test frames have a train frame within 2425 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 808.8 frames)
+Split FAILED: 100.0% of test frames have a train frame within 2427 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 809.7 frames)
 
 --- blocked, no gap ---
-Split FAILED: 4.9% of test frames have a train frame within 2443 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 814.7 frames)
+Split FAILED: 4.9% of test frames have a train frame within 2426 frame(s), which is 3 correlation times of 'sin_phi' (tau_int = 809.2 frames)
 
 --- blocked, gap = 3239 frames ---
 Split PASSED: no leakage or distribution shift found
@@ -91,13 +93,22 @@ python scripts/alanine_dipeptide_demo.py
 
 [`examples/01_check_your_split.ipynb`](examples/01_check_your_split.ipynb)
 walks through the same data, then trains models on a controlled example where
-the truth is known.
+the truth is known, repeated over 10 simulations.
 
-- **The random split misleads.** It reports R² = 0.79 for a model that scores
-  0.40 on a new trajectory.
-- **The blocked split is right.** It predicts the new-trajectory score.
+- **The random split misleads.** For a gradient-boosting model it reports
+  R² = 0.78 ± 0.01, while the same model scores 0.37 ± 0.09 on a new
+  trajectory. A nearest-neighbour model looks perfect (0.98) and scores
+  below zero.
+- **The blocked split is right on average.** It reports 0.38, against 0.36 on
+  new trajectories, but a single blocked estimate scatters by about ±0.15.
 - **Error bars.** On the real data, the honest standard error of a test score
-  is ten times the naive one.
+  is ten times the naive one. To compare two models, put the error bar on
+  their paired difference.
+
+How much a leaky split inflates a score depends on the data. On the real
+alanine dipeptide and pentapeptide sets, simple models scored within about 10%
+of their new-trajectory scores even with a random split; there the problem was
+mainly the error bars.
 
 ## Validation
 
@@ -105,19 +116,24 @@ the truth is known.
 results and with emcee and pymbar, and cites the methods. In brief:
 
 - **Correlation time.** On processes where the answer is known exactly, the
-  correlation time is within about 2% of it, and it agrees with pymbar and
-  emcee.
+  mean over 20 repeats is within about 2% of it, and agrees with pymbar and
+  emcee; a single estimate from a trajectory 2000 `tau_int` long scatters by
+  7-13%. Geyer's estimator recovers a slow process that carries only 10% of the
+  variance, which Sokal's window misses by a factor of 8; a block-average
+  cross-check catches oscillating autocorrelations.
 - **Uncertainty.** It predicts the spread of a sample mean to within 2%.
-- **Distribution-shift check.** The check in `validate_split` never flagged a
-  stationary split in the tests. It is conservative, so with slow features it
-  can miss moderate shifts. The uncorrected KS test flags 73-99% of stationary
-  splits.
+- **Leakage check.** Random splits of independent frames fail on leakage in
+  under 1% of cases, with up to 50 features.
+- **Distribution-shift check.** It never flagged a stationary blocked split in
+  the tests, including sets that use only every 10th frame. It is
+  conservative, so with slow features it can miss moderate shifts. The
+  uncorrected KS test flags 73-99% of stationary splits.
 
 ## What it provides
 
 | Function | What it does |
 | --- | --- |
-| `integrated_autocorrelation_time(x, traj_ids, method)` | Correlation time per feature, in frames. Geyer's initial monotone sequence estimator by default; `method="sokal"` for Sokal's automatic window. |
+| `integrated_autocorrelation_time(x, traj_ids, *, method, check_blocks)` | Correlation time per feature, in frames. Geyer's initial monotone sequence estimator by default, with a block-average cross-check; `method="sokal"` for Sokal's automatic window. |
 | `effective_sample_size(x, traj_ids)` | Number of independent samples per feature, `n / (2 * tau_int)`. |
 | `drift_test(x, traj_ids)` | KS test between the first and second half of each trajectory. |
 | `random_split(n_frames, test_frac, seed)` | Frame-level shuffle; the leaky baseline. |
@@ -137,18 +153,22 @@ A split passes when both checks pass.
 
 1. **Leakage.** No test frame may have a train frame within
    `round(gap_factor * (tau_int - 0.5))` frames in the same trajectory, using
-   the slowest feature. `gap_factor` defaults to 3. `tau_int - 0.5` is zero for
-   uncorrelated frames, so independent data passes with a random split.
+   the slowest feature that is autocorrelated at all. `gap_factor` defaults to 3.
+   A feature counts as autocorrelated when a Ljung-Box test on its first 10
+   autocorrelations rejects independence at `alpha / n_features`, so
+   independent frames need no gap.
 2. **Distribution shift.** Each feature's train and test distributions are
    compared with a two-sample KS test. Correlated frames make the ordinary
-   p-value far too small, so the test uses effective sample sizes
-   `n / (2 * tau_int)` instead of frame counts. The split fails if any feature
-   has `p < alpha / n_features` (`alpha` defaults to 0.05).
+   p-value far too small, so the test uses each set's effective sample size
+   instead of its frame count: `n^2 / (n + 2 sum_k P(k) rho(k))`, where `P(k)`
+   counts the set's frame pairs `k` apart. For a contiguous block that is about
+   `n / (2 * tau_int)`. The split fails if any feature has
+   `p < alpha / n_features` (`alpha` defaults to 0.05).
 
-Here `tau_int` is estimated from pairs of frames in the same set (train with
-train, test with test), each set centred on its own mean. A shift between
-train and test then shows up as a shift, rather than as a long correlation
-time that would hide it.
+Here `tau_int` and `rho(k)` are estimated from all frames, each centred on the
+mean of its own set (train, test, or neither). A shift between train and test
+then shows up as a shift, rather than as a long correlation time that would
+hide it, and the estimate does not depend on how the sets interleave.
 
 ## Reading the results
 
@@ -164,15 +184,24 @@ time that would hide it.
 - `tau_int = 1/2 + sum of rho(k) for k >= 1`, so uncorrelated data gives 0.5
   and the variance of a mean is `var(x) * 2 * tau_int / n`.
 - Frames of one trajectory must be contiguous and in time order.
-- Estimating `tau_int` needs trajectories much longer than `tau_int` itself (a
-  common rule of thumb is 50 times longer); a `DiagnosticWarning` says when
-  that fails. A process slower than your trajectory cannot be detected from
-  that trajectory.
+- Estimating `tau_int` needs trajectories much longer than `tau_int` itself. A
+  `DiagnosticWarning` says when more than 2% of the frames lie within one
+  `tau_int` of the start of their trajectory (for one trajectory, shorter than
+  50 `tau_int`; with many short trajectories, even next to a long one, the
+  pooled estimate is biased low), or when the autocorrelation never decayed to
+  noise. A process slower than your trajectories cannot be detected from
+  them.
 - Version 0.1.0 used Sokal's window by default. It can miss a slow process
-  that carries little of the variance, so Geyer's estimator is now the default
-  (see [validation](docs/validation.md#2-two-time-scales-why-geyer-is-the-default)).
-- The distribution-shift check is conservative; a pass on a slow feature means
-  no evidence of a shift, not proof there is none.
+  that carries little of the variance, so from 0.2.0 Geyer's estimator is the
+  default (see [validation](docs/validation.md#2-two-time-scales-why-geyer-is-the-default)).
+  Both stop early when the autocorrelation oscillates (frames that resolve
+  vibrations); a block-average cross-check catches gross misses and warns.
+- The distribution-shift check is conservative, and more so for discrete
+  features; a pass on a slow feature means no evidence of a shift, not proof
+  there is none.
+- A feature whose neighbouring frames are anticorrelated has a small
+  `tau_int`, so the leakage window it implies can be too small;
+  `validate_split` warns when that happens.
 - With several trajectories, each is centred on the mean of all the data, so
   trajectories stuck in different states show up as a long correlation time.
 - The p-values from `drift_test` and `split_test` treat frames as independent.

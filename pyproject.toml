@@ -31,7 +31,12 @@ examples = [
     # mdshare 0.4.2 imports these without declaring them; pkg_resources was removed in setuptools 81.
     "pyyaml",
     "setuptools<81",
+    # For the notebooks in examples/.
+    "scikit-learn>=1.2",
+    "matplotlib>=3.6",
 ]
+# Reference implementations that tests/test_validation.py compares against.
+validation = ["emcee>=3", "pymbar>=4"]
 test = ["pytest>=7"]
 dev = ["pytest>=7", "ruff>=0.4"]
 
@@ -44,6 +49,8 @@ packages = ["md_split_diagnostics"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A DiagnosticWarning in a test that does not expect one is a bug.
+filterwarnings = ["error::md_split_diagnostics.DiagnosticWarning"]
 
 [tool.ruff]
 line-length = 100

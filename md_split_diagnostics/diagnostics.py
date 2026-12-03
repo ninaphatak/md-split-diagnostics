@@ -10,12 +10,16 @@ Shape conventions used throughout:
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
 from scipy.stats import ks_2samp, kstwobign
 
+from ._checks import DiagnosticWarning, as_index_array, as_traj_ids, check_finite
+
 __all__ = [
+    "DiagnosticWarning",
     "SplitReport",
     "adjacent_fraction",
     "drift_test",
@@ -26,24 +30,19 @@ __all__ = [
 ]
 
 
+# A trajectory should be at least this many tau_int long for the estimate to
+# be trusted. 50 is the rule of thumb of Sokal (1997) and of emcee.
+MIN_TAUS_PER_TRAJECTORY = 50
+
+
 def _as_2d(x: np.ndarray) -> np.ndarray:
     x = np.asarray(x, dtype=float)
     if x.ndim == 1:
-        return x.reshape(-1, 1)
-    if x.ndim != 2:
+        x = x.reshape(-1, 1)
+    elif x.ndim != 2:
         raise ValueError(f"x must be 1-D or 2-D, got shape {x.shape}")
+    check_finite(x)
     return x
-
-
-def _as_traj_ids(traj_ids: np.ndarray | None, n_frames: int) -> np.ndarray:
-    if traj_ids is None:
-        return np.zeros(n_frames, dtype=int)
-    traj_ids = np.asarray(traj_ids)
-    if traj_ids.shape != (n_frames,):
-        raise ValueError(
-            f"traj_ids must have shape ({n_frames},), got {traj_ids.shape}"
-        )
-    return traj_ids
 
 
 def _pooled_autocovariance(x: np.ndarray, traj_ids: np.ndarray) -> np.ndarray:
@@ -66,59 +65,189 @@ def _pooled_autocovariance(x: np.ndarray, traj_ids: np.ndarray) -> np.ndarray:
     return acov / n_frames
 
 
+def _cross_correlate(a: np.ndarray, b: np.ndarray, n_lags: int) -> np.ndarray:
+    """sum_t a[t] * b[t + k] for k = 0 .. n_lags - 1, along axis 0, via FFT."""
+    nfft = 1 << (2 * len(a) - 1).bit_length()  # zero-pad so lags do not wrap
+    spectrum = np.fft.rfft(a, n=nfft, axis=0).conj() * np.fft.rfft(b, n=nfft, axis=0)
+    return np.fft.irfft(spectrum, n=nfft, axis=0)[:n_lags]
+
+
+def _within_set_autocovariance(
+    x: np.ndarray, traj_ids: np.ndarray, groups: np.ndarray
+) -> np.ndarray:
+    """Autocovariance using only pairs of frames from the same set.
+
+    ``groups`` labels each frame 0 (train), 1 (test) or -1 (unused, e.g. a
+    gap). Each set is centred on its own mean, and only pairs inside one set
+    and one trajectory count, each lag averaged over the pairs available.
+    A mean shift between train and test therefore cannot masquerade as slow
+    correlation, while trajectories at different levels within a set still
+    show up as slow. Lags with fewer than a quarter of the lag-0 pairs are
+    dropped, since their average is too noisy. (A random split keeps at least
+    half of the pairs at every lag, so it is never cut short.)
+    """
+    n_features = x.shape[1]
+    longest = _longest_run(traj_ids)
+    total = np.zeros((longest, n_features))
+    pairs = np.zeros(longest)
+    for g in (0, 1):
+        in_set = groups == g
+        mean = x[in_set].mean(axis=0)
+        for t in np.unique(traj_ids[in_set]):
+            rows = traj_ids == t
+            mask = in_set[rows].astype(float)
+            y = (x[rows] - mean) * mask[:, None]
+            m = len(y)
+            total[:m] += _cross_correlate(y, y, m)
+            pairs[:m] += _cross_correlate(mask, mask, m)
+    usable = np.flatnonzero(np.round(pairs) < 0.25 * pairs[0])
+    n_lags = int(usable[0]) if usable.size else longest
+    return total[:n_lags] / np.maximum(np.round(pairs[:n_lags]), 1)[:, None]
+
+
+def _geyer_tau(rho: np.ndarray) -> tuple[float, bool]:
+    """Geyer's initial monotone sequence estimate of tau_int from rho(0..).
+
+    Pairs Gamma_m = rho(2m) + rho(2m+1) are positive and decreasing for a
+    reversible process; the sum stops at the first non-positive pair, and
+    later pairs are capped by earlier ones. Returns (tau, truncated), where
+    truncated is False if no pair ever turned non-positive.
+    """
+    m = len(rho) // 2
+    if m == 0:
+        return 0.5, False
+    gamma = rho[0 : 2 * m : 2] + rho[1 : 2 * m : 2]
+    nonpositive = np.flatnonzero(gamma <= 0)
+    stop = int(nonpositive[0]) if nonpositive.size else m
+    gamma = np.minimum.accumulate(gamma[:stop])
+    # 1/2 + sum_{k>=1} rho(k) = sum_{k>=0} rho(k) - 1/2
+    return float(gamma.sum() - 0.5), bool(nonpositive.size)
+
+
+def _sokal_tau(rho: np.ndarray, c: float) -> tuple[float, bool]:
+    """Sokal's self-consistent window: the smallest M with M >= c * tau_int(M)."""
+    running = np.cumsum(rho) - 0.5  # running[M] = 1/2 + sum_{k=1..M} rho(k)
+    ok = np.arange(len(rho)) >= c * running
+    window = int(np.argmax(ok)) if ok.any() else len(rho) - 1
+    return float(running[window]), bool(ok.any())
+
+
 def integrated_autocorrelation_time(
     x: np.ndarray,
     traj_ids: np.ndarray | None = None,
+    method: str = "geyer",
     c: float = 5.0,
 ) -> np.ndarray:
     """Integrated autocorrelation time per feature, in frames.
 
     Uses the convention tau_int = 1/2 + sum_{k>=1} rho(k), so an
     uncorrelated series has tau_int = 0.5 and the variance of the mean is
-    var(x) * 2 * tau_int / n.
+    var(x) * 2 * tau_int / n. (emcee and pymbar report 1 + 2 sum rho(k),
+    which is twice this.)
 
-    The sum is truncated at the smallest window M with M >= c * tau_int(M)
-    (Sokal's automatic windowing).
+    The sum over lags has to be cut off, because rho(k) at long lags is
+    mostly noise. Two rules are offered:
+
+    ``"geyer"`` (default)
+        Geyer's initial monotone sequence estimator (Geyer 1992): sum pairs
+        rho(2m) + rho(2m+1) until the first non-positive pair, forcing the
+        pairs to decrease. It keeps summing while the autocorrelation is
+        still positive, so a slow process that carries only a small part of
+        the variance is not cut off. This is the usual situation in MD, where
+        fast vibrations sit on top of slow conformational changes.
+    ``"sokal"``
+        Sokal's automatic window (Sokal 1997): the smallest M with
+        M >= c * tau_int(M). Also used by emcee. It works well for a single
+        time scale but can stop far too early when a fast process dominates
+        the variance; see docs/validation.md.
 
     With several trajectories, rho(k) is estimated within each trajectory
-    and the estimates are combined before windowing. Every trajectory is
+    and the estimates are combined before truncation. Every trajectory is
     centred on the mean of the whole data set, so trajectories that sit at
     different levels show up as a long correlation time rather than being
     hidden.
 
     The estimate is only trustworthy when each trajectory is much longer
-    than tau_int (a common rule of thumb is 50 times longer).
+    than tau_int (a common rule of thumb is 50 times longer). A process
+    slower than the trajectory cannot be detected at all.
 
     Parameters
     ----------
     x : (n_frames,) or (n_frames, n_features) array
     traj_ids : (n_frames,) int array or None
+    method : {"geyer", "sokal"}
     c : float
-        Window constant; 5 is Sokal's usual choice.
+        Window constant for ``method="sokal"``; 5 is Sokal's usual choice.
 
     Returns
     -------
     tau : (n_features,) float array
         NaN for a feature that never varies.
+
+    Warns
+    -----
+    DiagnosticWarning
+        If a feature never varies, or if the longest trajectory is shorter
+        than 50 tau_int, in which case the estimate is probably too small.
     """
     x = _as_2d(x)
     if x.shape[0] < 2:
         raise ValueError("need at least 2 frames to estimate an autocorrelation time")
+    if method not in ("geyer", "sokal"):
+        raise ValueError(f"method must be 'geyer' or 'sokal', got {method!r}")
     if c <= 0:
         raise ValueError(f"c must be positive, got {c}")
-    traj_ids = _as_traj_ids(traj_ids, x.shape[0])
+    traj_ids = as_traj_ids(traj_ids, x.shape[0])
 
     acov = _pooled_autocovariance(x, traj_ids)
-    lags = np.arange(acov.shape[0])
-    tau = np.full(x.shape[1], np.nan)
-    for j in range(x.shape[1]):
-        if acov[0, j] <= 0:
+    return _tau_from_acov(acov, _longest_run(traj_ids), x, method, c)
+
+
+def _longest_run(traj_ids: np.ndarray) -> int:
+    return int(np.max(np.unique(traj_ids, return_counts=True)[1]))
+
+
+def _tau_from_acov(
+    acov: np.ndarray,
+    longest: int,
+    x: np.ndarray,
+    method: str = "geyer",
+    c: float = 5.0,
+    warn_constant: bool = True,
+) -> np.ndarray:
+    """tau_int per feature from an autocovariance array; warns if unreliable."""
+    tau = np.full(acov.shape[1], np.nan)
+    no_window = np.zeros(acov.shape[1], dtype=bool)
+    for j in range(acov.shape[1]):
+        if acov[0, j] <= 1e-12 * max(np.mean(x[:, j] ** 2), np.finfo(float).tiny):
             continue
-        # running[M] = 1/2 + sum_{k=1..M} rho(k)
-        running = np.cumsum(acov[:, j] / acov[0, j]) - 0.5
-        ok = lags >= c * running
-        window = int(np.argmax(ok)) if ok.any() else len(lags) - 1
-        tau[j] = running[window]
+        rho = acov[:, j] / acov[0, j]
+        if method == "geyer":
+            tau[j], found = _geyer_tau(rho)
+        else:
+            tau[j], found = _sokal_tau(rho, c)
+        no_window[j] = not found
+
+    constant = np.flatnonzero(np.isnan(tau))
+    if constant.size and warn_constant:
+        warnings.warn(
+            f"feature column(s) {constant.tolist()[:10]} never vary; their tau_int is NaN "
+            "and they are ignored by validate_split",
+            DiagnosticWarning,
+            stacklevel=3,
+        )
+    too_short = np.flatnonzero(no_window | (longest < MIN_TAUS_PER_TRAJECTORY * tau))
+    if too_short.size:
+        worst = too_short[np.nanargmax(tau[too_short])]
+        warnings.warn(
+            f"the longest trajectory has {longest} frames, but feature column {worst} has "
+            f"tau_int ~ {tau[worst]:.1f} frames; trajectories shorter than "
+            f"{MIN_TAUS_PER_TRAJECTORY} tau_int give estimates that are probably too small "
+            f"(feature column(s) {too_short.tolist()[:10]} affected). Treat tau_int as a "
+            "lower bound, or use longer trajectories.",
+            DiagnosticWarning,
+            stacklevel=3,
+        )
     return tau
 
 
@@ -160,7 +289,7 @@ def drift_test(
     pvalue : (n_features,) float array
     """
     x = _as_2d(x)
-    traj_ids = _as_traj_ids(traj_ids, x.shape[0])
+    traj_ids = as_traj_ids(traj_ids, x.shape[0])
 
     first_idx = []
     second_idx = []
@@ -209,9 +338,12 @@ def adjacent_fraction(
     -------
     float in [0, 1]; 0.0 if there are no test frames.
     """
-    traj_ids = _as_traj_ids(traj_ids, n_frames)
-    train_idx = np.asarray(train_idx, dtype=int)
-    test_idx = np.asarray(test_idx, dtype=int)
+    traj_ids = as_traj_ids(traj_ids, n_frames)
+    train_idx = as_index_array(train_idx, n_frames, "train_idx")
+    test_idx = as_index_array(test_idx, n_frames, "test_idx")
+    window = int(window)
+    if window < 0:
+        raise ValueError(f"window must be >= 0, got {window}")
 
     if test_idx.size == 0:
         return 0.0
@@ -252,8 +384,10 @@ def split_test(
             one train frame within ``window`` frames in the same trajectory.
     """
     x = _as_2d(x)
-    train_idx = np.asarray(train_idx, dtype=int)
-    test_idx = np.asarray(test_idx, dtype=int)
+    train_idx = as_index_array(train_idx, len(x), "train_idx")
+    test_idx = as_index_array(test_idx, len(x), "test_idx")
+    if train_idx.size == 0 or test_idx.size == 0:
+        raise ValueError("train_idx and test_idx must both be non-empty")
 
     statistic = np.empty(x.shape[1])
     pvalue = np.empty(x.shape[1])
@@ -267,6 +401,15 @@ def split_test(
             len(x), train_idx, test_idx, traj_ids, window
         ),
     }
+
+
+def _percent(fraction: float) -> str:
+    """Format a fraction so that a small non-zero value never reads as 0.0%."""
+    if 0 < fraction < 0.001:
+        return "<0.1%"
+    if 0.999 < fraction < 1:
+        return ">99.9%"
+    return f"{fraction:.1%}"
 
 
 @dataclass(frozen=True)
@@ -311,7 +454,7 @@ class SplitReport:
         width = max(len(name) for name in self.feature_names + ["feature"])
         lines = [
             f"Split {'PASSED' if self.passed else 'FAILED'}: {self.reason}",
-            f"  leakage: {self.adjacent_fraction:.1%} of test frames have a train "
+            f"  leakage: {_percent(self.adjacent_fraction)} of test frames have a train "
             f"frame within {self.window} frame(s)",
             f"  {'feature':<{width}}  {'tau_int':>10}  {'KS stat':>8}  {'KS p':>9}",
         ]
@@ -352,8 +495,10 @@ def validate_split(
         ``alpha / n_features``. The limiting feature is the one with the
         smallest p-value.
 
-    tau_int is estimated from all of ``x``, not from the train or test
-    frames alone.
+    tau_int is estimated with Geyer's estimator from pairs of frames that
+    lie in the same set (both train or both test), each set centred on its
+    own mean. A shift between train and test therefore shows up as a shift,
+    not as a long correlation time that would hide it.
 
     Parameters
     ----------
@@ -374,8 +519,8 @@ def validate_split(
     """
     x = _as_2d(x)
     n_frames, n_features = x.shape
-    train_idx = np.asarray(train_idx, dtype=int)
-    test_idx = np.asarray(test_idx, dtype=int)
+    train_idx = as_index_array(train_idx, n_frames, "train_idx")
+    test_idx = as_index_array(test_idx, n_frames, "test_idx")
     if train_idx.size == 0 or test_idx.size == 0:
         raise ValueError("train_idx and test_idx must both be non-empty")
     if np.intersect1d(train_idx, test_idx).size:
@@ -388,8 +533,27 @@ def validate_split(
             f"got {len(feature_names)} feature names for {n_features} features"
         )
 
-    tau = integrated_autocorrelation_time(x, traj_ids)
-    varying = np.isfinite(tau)
+    traj_ids = as_traj_ids(traj_ids, n_frames)
+    groups = np.full(n_frames, -1)
+    groups[train_idx] = 0
+    groups[test_idx] = 1
+    acov = _within_set_autocovariance(x, traj_ids, groups)
+    tau = _tau_from_acov(acov, _longest_run(traj_ids), x, warn_constant=False)
+    used = np.concatenate([train_idx, test_idx])
+    varying = np.ptp(x[used], axis=0) > 0
+    constant = np.flatnonzero(~varying)
+    if constant.size:
+        warnings.warn(
+            f"feature(s) {[feature_names[j] for j in constant[:10]]} never vary; "
+            "they are ignored",
+            DiagnosticWarning,
+            stacklevel=2,
+        )
+    # A feature that is constant within train and within test but differs
+    # between them (say 0 in train, 1 in test) has no within-set correlation
+    # to measure; treat its frames as independent so the shift check sees it.
+    tau[varying & np.isnan(tau)] = 0.5
+    tau[~varying] = np.nan
     failures = []
     limiting = None
 
@@ -403,7 +567,7 @@ def validate_split(
     if adjacent > 0:
         limiting = feature_names[slowest]
         failures.append(
-            f"{adjacent:.1%} of test frames have a train frame within {window} "
+            f"{_percent(adjacent)} of test frames have a train frame within {window} "
             f"frame(s), which is {gap_factor:g} correlation times of "
             f"'{limiting}' (tau_int = {tau[slowest]:.1f} frames)"
         )

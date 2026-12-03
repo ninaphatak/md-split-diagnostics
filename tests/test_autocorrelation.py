@@ -3,6 +3,7 @@ import pytest
 from conftest import ar1, ar1_tau_int
 
 from md_split_diagnostics.diagnostics import (
+    DiagnosticWarning,
     _pooled_autocovariance,
     effective_sample_size,
     integrated_autocorrelation_time,
@@ -38,7 +39,8 @@ def test_trajectories_at_different_levels_look_slow():
     x = np.random.default_rng(0).normal(size=20_000)
     x[10_000:] += 5
     traj_ids = np.repeat([0, 1], 10_000)
-    assert integrated_autocorrelation_time(x, traj_ids)[0] > 100
+    with pytest.warns(DiagnosticWarning, match="lower bound"):
+        assert integrated_autocorrelation_time(x, traj_ids)[0] > 100
 
 
 def test_autocovariance_does_not_cross_trajectory_boundary():
@@ -54,7 +56,8 @@ def test_autocovariance_does_not_cross_trajectory_boundary():
 
 def test_tau_of_constant_feature_is_nan():
     x = np.column_stack([np.ones(1000), ar1(0.5, 1000)])
-    tau = integrated_autocorrelation_time(x)
+    with pytest.warns(DiagnosticWarning, match=r"column\(s\) \[0\] never vary"):
+        tau = integrated_autocorrelation_time(x)
     assert np.isnan(tau[0])
     assert np.isfinite(tau[1])
 

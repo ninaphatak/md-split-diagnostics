@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ._checks import as_traj_ids
+
 __all__ = ["blocked_split", "random_split"]
 
 
@@ -23,6 +25,8 @@ def random_split(
     has a train frame as an immediate neighbour.
     """
     _check_test_frac(test_frac)
+    if n_frames < 2:
+        raise ValueError(f"need at least 2 frames to split, got {n_frames}")
     rng = np.random.default_rng(seed)
     frames = rng.permutation(n_frames)
     n_test = int(round(n_frames * test_frac))
@@ -49,14 +53,7 @@ def blocked_split(
     if gap < 0:
         raise ValueError(f"gap must be >= 0, got {gap}")
 
-    if traj_ids is None:
-        traj_ids = np.zeros(n_frames, dtype=int)
-    traj_ids = np.asarray(traj_ids)
-
-    if len(traj_ids) != n_frames:
-        raise ValueError(
-            f"traj_ids must have length n_frames={n_frames}, got {len(traj_ids)}"
-        )
+    traj_ids = as_traj_ids(traj_ids, n_frames)
 
     train_indices = []
     test_indices = []

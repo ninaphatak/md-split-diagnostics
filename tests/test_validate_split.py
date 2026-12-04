@@ -2,7 +2,13 @@ import numpy as np
 import pytest
 from conftest import ar1
 
-from md_split_diagnostics import SplitReport, blocked_split, random_split, validate_split
+from md_split_diagnostics import (
+    DiagnosticWarning,
+    SplitReport,
+    blocked_split,
+    random_split,
+    validate_split,
+)
 
 N = 50_000
 
@@ -78,7 +84,8 @@ def test_correlation_alone_is_not_reported_as_shift(correlated):
 def test_constant_feature_is_ignored(correlated):
     x = np.column_stack([correlated, np.ones(N)])
     train, test = blocked_split(N, 0.2, gap=100)
-    report = validate_split(x, train, test)
+    with pytest.warns(DiagnosticWarning, match="never vary"):
+        report = validate_split(x, train, test)
     assert report.passed
     assert np.isnan(report.tau_int[2])
     assert report.ks_pvalue[2] == 1.0
@@ -110,3 +117,54 @@ def test_rejects_bad_input(correlated):
         validate_split(correlated, train, np.array([], dtype=int))
     with pytest.raises(ValueError, match="feature names"):
         validate_split(correlated, train, test, feature_names=["only_one"])
+
+
+def test_shift_between_train_and_test_is_not_mistaken_for_slow_correlation(correlated):
+    # A step at the start of the test block must be reported as a shift. If
+    # tau were estimated across the step, the step itself would look like a
+    # very slow process and hide the shift behind a huge leakage window.
+    x = correlated.copy()
+    train, test = blocked_split(N, 0.2, gap=100)
+    x[test, 0] += 1.0
+    report = validate_split(x, train, test, feature_names=["fast", "slow"])
+    assert report.tau_int[0] == pytest.approx(1.5, rel=0.1)
+    assert report.adjacent_fraction == 0.0
+    assert report.limiting_feature == "fast"
+    assert "distributions of 'fast' differ" in report.reason
+
+
+def test_tau_is_estimated_correctly_from_a_random_split(correlated):
+    # With a random split, train and test frames interleave; tau must still
+    # come out right so the leakage window is right.
+    train, test = random_split(N, 0.2, seed=1)
+    report = validate_split(correlated, train, test)
+    np.testing.assert_allclose(report.tau_int, [1.5, 9.5], rtol=0.1)
+
+
+def test_feature_constant_within_sets_but_different_between_them_fails():
+    x = np.zeros((N, 1))
+    train, test = blocked_split(N, 0.2, gap=100)
+    x[test] = 1.0
+    report = validate_split(x, train, test, feature_names=["state"])
+    assert not report.passed
+    assert "distributions of 'state' differ" in report.reason
+
+
+def test_tiny_leakage_is_not_printed_as_zero_percent(correlated):
+    # The window is about 27 frames, so a 20-frame gap leaves ~7 of 10,000
+    # test frames too close to train.
+    train, test = blocked_split(N, 0.2, gap=20)
+    report = validate_split(correlated, train, test)
+    assert 0 < report.adjacent_fraction < 0.001
+    assert "<0.1% of test frames" in report.reason
+    assert "0.0%" not in str(report)
+
+
+@pytest.mark.parametrize("test_frac", [0.2, 0.5, 0.8])
+def test_random_split_fails_whatever_the_test_fraction(correlated, test_frac):
+    # Train/test pairs at each lag drop to half the frames at test_frac = 0.5;
+    # the correlation time must still be measured over enough lags.
+    train, test = random_split(N, test_frac, seed=0)
+    report = validate_split(correlated, train, test)
+    assert not report.passed
+    assert report.tau_int[1] == pytest.approx(9.5, rel=0.15)

@@ -2,6 +2,7 @@
 
 from .data import Dataset, dihedrals_to_features, load_alanine_dipeptide, load_features
 from .diagnostics import (
+    DiagnosticWarning,
     SplitReport,
     adjacent_fraction,
     drift_test,
@@ -12,10 +13,11 @@ from .diagnostics import (
 )
 from .splits import blocked_split, random_split
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "Dataset",
+    "DiagnosticWarning",
     "SplitReport",
     "adjacent_fraction",
     "blocked_split",

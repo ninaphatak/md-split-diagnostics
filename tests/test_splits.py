@@ -71,7 +71,7 @@ def test_blocked_split_rejects_negative_gap(gap):
 
 @pytest.mark.parametrize("test_frac, gap", [(0.2, 8), (0.2, 20), (0.01, 0)])
 def test_blocked_split_rejects_empty_sets(test_frac, gap):
-    with pytest.raises(ValueError, match="Not enough frames"):
+    with pytest.raises(ValueError, match="too few"):
         blocked_split(10, test_frac=test_frac, gap=gap)
 
 

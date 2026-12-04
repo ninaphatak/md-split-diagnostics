@@ -666,7 +666,8 @@ def test_slow_values_of_a_feature_that_is_mostly_zero_leak(zeros, phi):
         rng = np.random.default_rng(s)
         values = 2.0 + ar1(phi, 4000, n_features=3, seed=10 + s)
         x = np.where(rng.random((4000, 3)) < zeros, 0.0, values)
-        report = validate_split(x, *random_split(4000, 0.2, seed=s))
+        # 4000 frames are short for a memory of about 200 frames, which also warns.
+        report = _quiet_report(x, *random_split(4000, 0.2, seed=s))
         assert not report.passed and report.window > 0
 
 
@@ -757,3 +758,113 @@ def test_many_trajectories_with_gaps_stay_fast():
     start = time.perf_counter()
     validate_split(x, *split, traj_ids=traj_ids)
     assert time.perf_counter() - start < 10
+
+
+# --- Fifth review: problems found in the fourth round of fixes ---
+
+
+def _bursts(n, starts, length, rng):
+    """Zero except bursts of `length` frames, each at its own level."""
+    x = np.zeros(n)
+    for start in starts:
+        x[start : start + length] = 1 + rng.exponential() + 0.1 * rng.normal(size=length)
+    return x
+
+
+def test_bursts_with_unrelated_levels_need_only_a_short_gap():
+    # The values' memory multiplied their correlation in order of events by
+    # the mean spacing of events: 20 bursts of 5 frames got a memory of 229
+    # frames, and this honest split failed every time.
+    for s in range(10):
+        rng = np.random.default_rng(s)
+        x = _bursts(20_000, rng.choice(19_990, 20, replace=False), 5, rng)
+        report = validate_split(x, *blocked_split(20_000, 0.2, gap=50))
+        assert report.passed and report.window < 50
+
+
+def test_slow_values_of_a_feature_that_is_mostly_zero_leak_on_either_path():
+    # Above 5000 expected event pairs (55% zeros here) the values' persistence
+    # was never measured, so this blocked split passed with a window of 16.
+    for s in range(3):
+        rng = np.random.default_rng(s)
+        values = 2.0 + ar1(0.99, 4000, seed=300 + s)[:, 0]
+        x = np.where(rng.random(4000) < 0.63, 0.0, values)
+        report = _quiet_report(x, *blocked_split(4000, 0.2, gap=120))
+        assert not report.passed and report.window > 120
+
+
+def test_two_valued_slow_values_of_a_feature_that_is_mostly_zero_leak():
+    # The value test needed three distinct values, so these leaky splits passed.
+    caught = 0
+    for s in range(5):
+        rng = np.random.default_rng(s)
+        state = np.zeros(3000, dtype=bool)
+        flips = rng.random(3000) < 0.005  # a slow two-state chain, tau_int about 100
+        state = np.cumsum(flips) % 2 == 1
+        x = np.column_stack(
+            [np.where(rng.random(3000) < 0.6, 0.0, np.where(state, 2.0, 1.0)),
+             rng.normal(size=(3000, 9))]
+        )
+        report = _quiet_report(x, *random_split(3000, 0.2, seed=s))
+        caught += not report.passed and report.limiting_feature == "f0"
+    assert caught >= 4
+
+
+def test_values_in_a_discarded_gap_do_not_set_the_memory():
+    # The values' memory was measured over the gap frames too, so a level
+    # change there failed this honest split with a window of about 1300.
+    for s in range(5):
+        rng = np.random.default_rng(s)
+        x = np.where(rng.random(20_000) < 0.9, 0.0, 2 + rng.normal(size=20_000))
+        x[6000:10_000] = np.where(x[6000:10_000] != 0, x[6000:10_000] + 2, 0.0)
+        train = np.r_[np.arange(6000), np.arange(10_000, 14_000)]
+        report = validate_split(x, train, np.arange(15_000, 20_000))
+        assert report.window < 50
+
+
+def test_ranks_get_their_own_decision_about_a_discarded_gap():
+    # Spikes hide a level change in the gap from x but not from its ranks; the
+    # rank estimate kept the gap and asked for a window of about 700.
+    for s in range(5):
+        rng = np.random.default_rng(s)
+        x = ar1(0.5, 20_000, seed=200 + s)[:, 0]
+        x[6000:10_000] += 1.5
+        spikes = rng.random(20_000) < 0.02
+        x[spikes] += 100 * rng.normal(size=spikes.sum())
+        train = np.r_[np.arange(6000), np.arange(10_000, 14_000)]
+        report = validate_split(x, train, np.arange(14_500, 20_000))
+        assert report.window < 50
+
+
+def test_rare_independent_events_do_not_inflate_the_memory():
+    # 30 events with independent values got a memory of thousands of frames,
+    # and the documented recipe then threw away half the training data.
+    split = blocked_split(100_000, 0.2, gap=400)
+    for s in range(6):
+        rng = np.random.default_rng(s)
+        rare = np.zeros(100_000)
+        rare[rng.choice(100_000, 30, replace=False)] = 1 + rng.exponential(size=30)
+        x = np.column_stack([ar1(SLOW, 100_000, seed=5)[:, 0], rare])
+        assert validate_split(x, *split).memory[1] < 10
+
+
+def test_events_that_avoid_each_other_are_caught_when_simulation_is_too_costly(monkeypatch):
+    # With too little simulation budget, a one-sided Poisson tail gave events
+    # that never fall close together p = 1.
+    from md_split_diagnostics import diagnostics
+
+    monkeypatch.setattr(diagnostics, "SIMULATION_WORK", 1e4)
+    x = (np.arange(50_000) % 11 == 0) * 1.0
+    report = _quiet_report(x, *random_split(50_000, 0.2, seed=0))
+    assert not report.passed and report.window > 0
+
+
+def test_weakly_correlated_short_data_stays_fast():
+    # Permutation p-values ran every allowed draw for features that really are
+    # autocorrelated: 16 s for this, against 0.2 s before.
+    import time
+
+    x = ar1(0.15, 1000, n_features=50, seed=0)
+    start = time.perf_counter()
+    validate_split(x, *random_split(1000, 0.2, seed=0))
+    assert time.perf_counter() - start < 5

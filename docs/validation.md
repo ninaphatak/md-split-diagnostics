@@ -278,9 +278,12 @@ rare binary or lognormal features 20-50% of the time.
   across trajectories. The p-value is simulated from such placements. Events
   that cluster in time, avoid each other, or are more frequent in some
   trajectories than in others all raise the deviance. When the events take
-  many values (a feature that is mostly zero, say), whether successive events
-  have similar values is tested too, with the robust statistic over the
-  sequence of events, and the two p-values are combined (Bonferroni).
+  two or more values (a feature that is mostly zero, say), whether successive
+  events have similar values is tested too, with the robust statistic over
+  the sequence of events, and the two p-values are combined (Bonferroni).
+  When those values take only a few levels, the chi-squared tail can be far
+  too liberal, so their p-value then comes from permuting the values within
+  each set.
 
 A feature's memory, which sets the window, is its `tau_int`, unless one of
 these is more than 1.25 times longer (the margin keeps noise from replacing
@@ -288,33 +291,43 @@ these is more than 1.25 times longer (the margin keeps noise from replacing
 
 * the `tau_int` of its normal scores: heavy-tailed noise can hide a slow
   motion from `tau_int`;
-* `1/2 + sum |rho(k)|`, summed in pairs while they stand above 4 standard
-  errors, when `rho` turns clearly negative: anticorrelated or oscillating
-  motion, whose `tau_int` can be near zero;
-* for a feature tested through events that take many values,
-  `1/2 + (tau_int of the event values in order - 1/2) x the mean spacing of
-  events`: a slow process that shows only when the feature leaves its usual
-  value.
+* `1/2 + sum |rho(k)|` over the lags whose `|rho|` stands above 2 standard
+  errors (taken in pairs, and stopping at the first pair with neither), when
+  one of them is negative: anticorrelated or oscillating motion, whose
+  `tau_int` can be near zero. Leaving out the lags lost in noise keeps a
+  chance negative correlation from asking for more than its positive mirror
+  would;
+* for a feature that sits at one value at least half the time, whose other
+  values pass the persistence test: how long those values stay correlated,
+  measured over frame distances. For each distance `d`, `rho(d)` is the mean
+  product of the values of event pairs `d` frames apart, over that of an
+  event with itself, in bins of distances that hold at least 200 pairs, and
+  the memory sums `rho` times the bin width over the bins above 2 standard
+  errors. The errors treat each burst of consecutive events as one cluster,
+  since all pairs of two bursts share their values. An earlier version
+  multiplied the values' correlation in order of events by the mean spacing
+  of events, which gave bursts with unrelated values memories 20-150 times
+  too long.
 
 Share of 200 random splits of independent frames that failed (one trajectory
 unless stated):
 
 | features | frames | failed | of which on leakage |
 | --- | --- | --- | --- |
-| 1 Gaussian | 1000 | 5.5% | 0.5% |
-| 10 Gaussian | 1000 | 5.0% | 0.5% |
-| 50 Gaussian | 1000 | 3.0% | 0.5% |
+| 1 Gaussian | 1000 | 5.5% | 1.0% |
+| 10 Gaussian | 1000 | 5.5% | 1.0% |
+| 50 Gaussian | 1000 | 3.5% | 1.0% |
 | 50 Gaussian | 5000 | 2.0% | 0.0% |
-| 50 Gaussian | 150 | 1.5% | 1.0% |
-| 50 Gaussian | 100 | 3.0% | 2.0% |
+| 50 Gaussian | 150 | 2.0% | 1.5% |
+| 50 Gaussian | 100 | 4.0% | 3.0% |
 | 50 Gaussian, 100 trajectories of 20 | 2000 | 3.5% | 0.5% |
-| 50 Gaussian, spread 0.5 or 2 by trajectory | 1000 | 1.0% | 1.0% |
-| 50 lognormal (sigma 2) | 1000 | 3.0% | 0.5% |
-| 10 binary, 0.5% ones | 1000 | 0.0% | 0.0% |
-| 50 binary, 5.5% ones | 1000 | 0.5% | 0.5% |
+| 50 Gaussian, spread 0.5 or 2 by trajectory | 1000 | 2.0% | 2.0% |
+| 50 lognormal (sigma 2) | 1000 | 3.5% | 1.0% |
+| 10 binary, 0.5% ones | 1000 | 0.5% | 0.5% |
+| 50 binary, 5.5% ones | 1000 | 0.0% | 0.0% |
 | 50 binary, 45% ones | 5000 | 1.0% | 0.5% |
-| 20 Poisson counts (mean 0.5) | 1000 | 0.5% | 0.5% |
-| 20 zero 90% of the time, else normal | 4000 | 1.0% | 1.0% |
+| 20 Poisson counts (mean 0.5) | 1000 | 0.0% | 0.0% |
+| 20 zero 90% of the time, else normal | 4000 | 0.0% | 0.0% |
 
 Leakage failures stay at or below the test's level, `alpha` = 5%, which is how
 often some feature passes the test by chance. The other failures are
@@ -328,11 +341,28 @@ stated):
 | 3 Gaussian, trajectories at different levels (10 x 500) | 5000 | 100% | 396 |
 | 3 binary, trajectories at 2% or 30% ones (10 x 500) | 5000 | 100% | 110 |
 | persistent contact (50% on, lag-1 correlation 0.5) + 49 Gaussian | 300 | 100% | 3 |
-| 3 zero 90% of the time, values AR(1) 0.995 | 4000 | 100% | 602 |
+| 3 zero 90% of the time, values AR(1) 0.995 | 4000 | 100% | 656 |
 | anticorrelated AR(1), phi = -0.9 | 5000 | 100% | 24 |
-| oscillation, period 4, damping 0.98 | 5000 | 100% | 58 |
+| oscillation, period 4, damping 0.98 | 5000 | 100% | 57 |
 | AR(1) 0.95 under Cauchy noise | 1000 | 100% | 20 |
 | 3 AR(1) 0.6 | 100 | 100% | 6 |
+| zero 60% of the time, else a slow two-state value, + 9 Gaussian | 3000 | 98% | 240 |
+
+Features that are zero except in bursts must not be given the gap of the
+spacing between bursts. Share of 50 honest blocked splits (one trajectory of
+20,000 frames, plus 4 Gaussian features) that failed:
+
+| feature | frames | gap | failed | median window |
+| --- | --- | --- | --- | --- |
+| 20 bursts of 5 frames at independent levels | 20000 | 50 | 4% | 11 |
+| bursts of about 3 frames, one level each (2% of frames) | 20000 | 50 | 6% | 16 |
+| episodes of about 20 frames, values AR(1) 0.99 (tau_int 99.5) | 20000 | 400 | 0% | 89 |
+
+Of the 5 failures, 2 were the shift check flagging a Gaussian feature by
+chance, and 3 were leakage windows of 63-398 frames, where noise between
+bursts lengthened the values' memory. When that memory was the values'
+correlation in order of events times the mean spacing of events, such splits
+failed in 10 of 10 runs in review.
 
 ## Known limits
 
@@ -340,7 +370,8 @@ stated):
   motion slower than the trajectories. `integrated_autocorrelation_time` warns
   (`DiagnosticWarning`) when the trajectory ends cost the sum too much: when
   more than 2% of the frames lie within `tau_int - 1/2` frames of the start of
-  their trajectory (for a single trajectory, shorter than 50 `tau_int`;
+  their trajectory (for a single trajectory, shorter than 50 (`tau_int` - 1/2)
+  frames;
   independent frames never trip it), or when the
   ends cost more than 5% of `tau_int` at the lags summed, compared with one
   trajectory of all the frames (short trajectories next to long ones, or a slow
@@ -370,7 +401,10 @@ stated):
   caps its effective sample size at `n log10 n`, so an anticorrelated feature
   never gets an error bar of zero. For strongly anticorrelated features the
   floor is above the true value, which makes their error bars conservative.
-  Sokal's window returns about the floor for them.
+  Sokal's window, though, can return the floor for moderately anticorrelated
+  data whose true value is above it: for AR(1) with `phi` = -0.5 it understates
+  the variance of the mean by 15-36%. The default, Geyer's estimator, gets
+  these right.
 * **Spread that switches within a trajectory** sets no leakage window when the
   values themselves are uncorrelated: neighbouring frames then do not predict
   each other's values. The shift check still sizes its test by the switching.
@@ -381,19 +415,35 @@ stated):
   oscillation's envelope takes to decay (about half of it for a period of 4
   frames). Use a larger `gap_factor` for features that resolve vibrations.
 * **The test works on ranks.** A feature whose correlation lives only in rare
-  large excursions can pass it: in short windows of the pentapeptide data, one
-  feature with a lag-1 correlation of 0.62, carried by brief excursions, gave
-  p = 0.014 on its ranks against a threshold of 0.003. The test on raw values
-  would catch it, but rejects up to 100 times too often for heavy-tailed
-  independent features.
-* **A pure vibration is overestimated.** With no slow motion under it, an
-  oscillation that Geyer's sum stops on is replaced by the block average,
-  which can be many times too large (16 times for a period of 20 frames). The
-  error makes the window and the error bars conservative.
+  large excursions can pass it. In 100-120-frame windows of the pentapeptide
+  data, the test flagged 52-57% of the windows that a permutation version of
+  the classical Ljung-Box statistic on raw values flagged 71-78% of, at the
+  same false-flag rate; one feature with a lag-1 correlation of 0.62, carried
+  by brief excursions, gave p = 0.08 on its ranks.
+* **Ranks see a difference of spread as one of level for skewed features.**
+  Ranking over all frames keeps differences of level between trajectories,
+  which a random split leaks. For a skewed feature (a distance, an energy, a
+  count), a wider spread in one trajectory also moves its median, so random
+  splits of such data fail even when the frames are independent within each
+  trajectory: 10 of 10 for lognormal features whose trajectories alternate
+  between sigma 1 and 0.3. For symmetric features they pass.
+* **Weak correlations between separate episodes can be missed.** The memory
+  of a feature that sits at one value counts the correlation of its values
+  across bursts only where it stands clear of noise. Values that stay
+  correlated at 0.1-0.4 from one contact episode to the next, 100-200 frames
+  later, are found only partly: a blocked split with a gap of one such
+  correlation time was caught in 4 of 10 runs.
+* **A pure vibration is overestimated.** With no slow motion under it, Geyer's
+  sum stops at the end of the autocorrelation's first positive lobe and
+  leaves out the negative lobes that follow, so it can be many times too
+  large (16 times for a period of 20 frames). The error makes the window and
+  the error bars conservative.
 * **Simulated and permutation p-values** use a fixed seed, so a report is
-  reproducible, and stop within a fixed amount of work; when that work cannot
-  resolve the threshold (thousands of features with an event feature near it),
-  a Poisson tail decides instead.
+  reproducible, and stop within a fixed amount of work. When that work cannot
+  resolve the threshold (thousands of features), the asymptotic answer is
+  used instead: the chi-squared p-value, which is several times too small on
+  short data at such thresholds (about 5 times at 1e-5 for 300 frames), or,
+  for event features, a two-sided tail of the total count.
 * **The leakage rule is a convention.** Requiring 3 memory times between train
   and test frames is a judgement, not a theorem. The `gap_factor` argument
   changes it.

@@ -14,7 +14,7 @@ import warnings
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.stats import chi2, ks_2samp, kstwobign, norm, poisson, rankdata
+from scipy.stats import binom, chi2, ks_2samp, kstwobign, norm, poisson, rankdata
 
 from ._checks import (
     DiagnosticWarning,
@@ -82,9 +82,20 @@ EVENT_PAIRS_LIMIT = 5000
 PERMUTATION_FRAMES = 1000
 
 # Simulated p-values stop once this many draws reach the observed statistic
-# (Besag and Clifford 1991), and within this many elementary operations.
+# (Besag and Clifford 1991), or once so few have that a p-value above the
+# threshold has probability below STOP_SIGNIFICANT, and within this many
+# elementary operations.
 EXCEEDANCES = 20
+STOP_SIGNIFICANT = 1e-3
 SIMULATION_WORK = 1e9
+
+# The values of a feature's events (frames away from its most common value)
+# are tested by permutation when there are at most this many events, and
+# their memory is measured over frame distances binned to hold at least
+# VALUE_PAIRS pairs of events each.
+VALUE_PERMUTATION_EVENTS = 5000
+VALUE_PAIRS = 200
+VALUE_SE = 2.0
 
 # A long gap is cut out of the estimate when that lowers tau_int by more than this.
 GAP_RATIO = 1.5
@@ -790,8 +801,9 @@ def _permutation_pvalue(
     """p-value of _robust_q for one column, from permutations within each set.
 
     Simulation stops once EXCEEDANCES permuted statistics reach the observed
-    one (Besag and Clifford 1991). Returns None when the work needed to
-    resolve ``threshold`` would exceed SIMULATION_WORK.
+    one (Besag and Clifford 1991), or once so few have that a p-value at or
+    above ``threshold`` has probability below STOP_SIGNIFICANT. Returns None
+    when the work needed to resolve ``threshold`` would exceed SIMULATION_WORK.
     """
     n = c.size
     n_max = int(min(np.ceil(EXCEEDANCES / threshold), SIMULATION_WORK // (3 * n * h)))
@@ -809,7 +821,50 @@ def _permutation_pvalue(
         done += b
         if exceed >= EXCEEDANCES:
             return exceed / done
+        if binom.cdf(exceed, done, threshold) < STOP_SIGNIFICANT:
+            break
     return (1 + exceed) / (1 + done)
+
+
+def _shared_null_pvalues(
+    q_obs: np.ndarray,
+    traj: np.ndarray,
+    groups: np.ndarray,
+    h: int,
+    threshold: float,
+    rng: np.random.Generator,
+) -> np.ndarray | None:
+    """Permutation p-values of _robust_q for features with no ties, from one shared null.
+
+    A feature with no ties has the normal scores Phi^-1((i - 1/2) / n), i = 1..n,
+    in some order, so when frames are exchangeable every such feature has the
+    same null distribution of Q. It is simulated once, in growing batches, and
+    each feature stops as in _permutation_pvalue. Returns None when the work
+    needed to resolve ``threshold`` would exceed SIMULATION_WORK.
+    """
+    n = traj.size
+    n_max = int(min(np.ceil(EXCEEDANCES / threshold), SIMULATION_WORK // (3 * n * h)))
+    if n_max * threshold < 1:
+        return None
+    scores = norm.ppf((np.arange(1, n + 1) - 0.5) / n)
+    cap = max(1, int(2e6 // n))
+    pvalue = np.full(q_obs.size, np.nan)
+    exceed = np.zeros(q_obs.size)
+    done = 0
+    while done < n_max and np.isnan(pvalue).any():
+        b = min(max(50, done), cap, n_max - done)
+        sample = rng.permuted(np.repeat(scores[:, None], b, axis=1), axis=0)
+        null = _robust_q(_centre(sample, groups), traj, h)
+        open_ = np.isnan(pvalue)
+        exceed[open_] += np.count_nonzero(null[None, :] >= q_obs[open_, None], axis=1)
+        done += b
+        enough = open_ & (exceed >= EXCEEDANCES)
+        pvalue[enough] = exceed[enough] / done
+        clear = np.isnan(pvalue) & (binom.cdf(exceed, done, threshold) < STOP_SIGNIFICANT)
+        pvalue[clear] = (1 + exceed[clear]) / (1 + done)
+    rest = np.isnan(pvalue)
+    pvalue[rest] = (1 + exceed[rest]) / (1 + done)
+    return pvalue
 
 
 def _label_pairs(traj: np.ndarray, groups: np.ndarray, h: int, labels: np.ndarray) -> np.ndarray:
@@ -912,9 +967,12 @@ def _coincidence_pvalue(
     across all trajectories, so events that cluster in time, events that
     avoid each other, and events that are more frequent in some trajectories
     than in others all raise it. The p-value is simulated, stopping once
-    EXCEEDANCES draws reach the observed deviance. A Poisson tail for the
-    total sum C_k settles clear cases of clustering first, and is the answer
-    when SIMULATION_WORK cannot resolve the threshold.
+    EXCEEDANCES draws reach the observed deviance or so few have that the
+    threshold is clearly passed. A Poisson tail for the total sum C_k settles
+    clear cases of clustering first, a normal and a chi-squared tail with the
+    variance that random placement gives settle clearly null features, and a
+    two-sided Poisson tail is the answer when SIMULATION_WORK cannot resolve
+    the threshold.
     """
     total_expected = float(expected.sum())
     if total_expected <= 0:
@@ -924,6 +982,17 @@ def _coincidence_pvalue(
     if p_poisson < threshold / 100:
         return p_poisson
     deviance = float(_deviance(observed, expected)[0]) - 1e-9
+    # Random placement makes the total count less variable than a Poisson one,
+    # by about (1 - q)^2 for a largest event fraction q, so a clearly null
+    # feature can stop here; both tails used are conservative for that.
+    total_count = float(observed.sum())
+    q_max = max(k / f.size for f, k in zip(set_frames, set_events, strict=True))
+    shrink = max((1.0 - q_max) ** 2, 1e-6)
+    z = (total_count - total_expected) / np.sqrt(total_expected * shrink)
+    lags = int(np.count_nonzero(expected > 0))
+    clear = min(2.0 * norm.sf(abs(z)), chi2.sf(deviance / shrink, df=lags))
+    if clear > 10 * threshold:
+        return float(clear)
     total = sum(set_events)
     dense = max(
         (f.size for f, k in zip(set_frames, set_events, strict=True) if 10 * k > f.size),
@@ -940,8 +1009,17 @@ def _coincidence_pvalue(
         done += b
         if exceed >= EXCEEDANCES:
             return exceed / done
+        if binom.cdf(exceed, done, threshold) < STOP_SIGNIFICANT:
+            break
     if exceed == 0 and done * threshold < 1:
-        return p_poisson
+        # Too costly to resolve: a two-sided tail of the total decides, so
+        # events that avoid each other are not given p = 1. Sparse events are
+        # close to Poisson; dense ones are close to normal with the variance
+        # that random placement gives, where a Poisson tail is far too wide.
+        if q_max < 0.1:
+            p_lower = float(poisson.cdf(total_count, total_expected))
+            return min(1.0, 2.0 * min(p_poisson, p_lower))
+        return float(2.0 * norm.sf(abs(z)))
     return (1 + exceed) / (1 + done)
 
 
@@ -951,36 +1029,107 @@ def _event_value_pvalue(
     traj: np.ndarray,
     groups: np.ndarray,
     h: int,
-    threshold: float,
+    level: float,
     rng: np.random.Generator,
-) -> tuple[float, float]:
+) -> float:
     """Test whether the values of successive events stay correlated.
 
     The events' values, as normal scores of their ranks and centred on each
     set's mean, are taken in order of occurrence, and _robust_q is computed
     over 1..h events apart, inside one trajectory. This catches a slow
-    process that shows only when the feature leaves its common value.
-    Returns the p-value and how long the values stay correlated in frames:
-    1/2 + (tau_int of the sequence - 1/2) times the mean spacing of events.
+    process that shows only when the feature leaves its common value. When
+    the values take at most k/2 distinct levels (a few levels, heavily tied),
+    the chi-squared tail can be far too liberal, so any p-value below 10
+    times ``level`` is then recomputed by permuting the values within each
+    set; otherwise a p-value near ``level`` is, for up to
+    VALUE_PERMUTATION_EVENTS events.
     """
     pos = np.flatnonzero(events)
     k = pos.size
     hh = min(h, k - 1)
-    scores = norm.ppf((rankdata(x[pos]) - 0.5) / k)
+    if hh < 1:
+        return 1.0
+    values = x[pos]
+    scores = norm.ppf((rankdata(values) - 0.5) / k)
     own = groups[pos]
     c = _centre(scores[:, None], own)
     tr = traj[pos]
     q = float(_robust_q(c, tr, hh)[0])
     p = float(chi2.sf(q, df=hh))
-    if k <= PERMUTATION_FRAMES and threshold / 100 <= p < 10 * threshold:
+    tied = np.unique(values).size <= k / 2
+    near = k <= VALUE_PERMUTATION_EVENTS and level / 1000 <= p < 10 * level
+    if (tied and p < 10 * level) or near:
         sets = [np.flatnonzero(own == s) for s in np.unique(own)]
-        refined = _permutation_pvalue(c[:, 0], tr, sets, hh, q, threshold, rng)
+        refined = _permutation_pvalue(c[:, 0], tr, sets, hh, q, level, rng)
         if refined is not None:
             p = refined
-    tau = float(_estimate_tau(scores[:, None], tr, own, check_blocks=False).tau[0])
-    steps = np.diff(pos)[tr[1:] == tr[:-1]]
-    memory = 0.5 + (tau - 0.5) * steps.mean() if steps.size and tau > 0.5 else np.nan
-    return p, memory
+    return p
+
+
+def _value_memory(x: np.ndarray, events: np.ndarray, traj: np.ndarray, groups: np.ndarray) -> float:
+    """How long, in frames, the values of a feature's events stay correlated.
+
+    With c the events' values as normal scores of their ranks, centred on each
+    set's mean, rho(d) is the mean of c_i c_j over the pairs of events d frames
+    apart in one trajectory, divided by the mean of c_i^2. Distances are
+    grouped into bins at least d/8 wide that hold at least VALUE_PAIRS pairs.
+    A bin counts when its rho is above 2 standard errors; the errors treat
+    each run of consecutive events (a burst) as one cluster, since the pairs
+    of two bursts share their values. The memory is 1/2 + the sum of rho
+    times the bin width over the bins before the second one in a row that
+    does not count. Measured over frames rather than the order of events, so
+    bursts with unrelated values get a memory of about a burst, however far
+    apart the bursts are.
+    """
+    pos = np.flatnonzero(events)
+    k = pos.size
+    if k < 2:
+        return np.nan
+    scores = norm.ppf((rankdata(x[pos]) - 0.5) / k)
+    values = _centre(scores[:, None], groups[pos])[:, 0]
+    base = float(np.mean(values**2))
+    if base <= 0:
+        return np.nan
+    c = np.zeros(x.size)
+    c[pos] = values
+    prefix_c = np.r_[0.0, np.cumsum(c)]
+    prefix_e = np.r_[0.0, np.cumsum(events)]
+    segments = runs(traj)
+    end = np.empty(x.size, dtype=np.int64)
+    for s in segments:
+        end[s] = s.stop
+    end = end[pos]
+    burst = np.cumsum(np.r_[True, (np.diff(pos) > 1) | (traj[pos[1:]] != traj[pos[:-1]])]) - 1
+    longest = max(s.stop - s.start for s in segments)
+    indicator = events.astype(float)
+    cnt = np.zeros(longest)
+    for s in segments:
+        m = s.stop - s.start
+        cnt[:m] += _autocorrelate(indicator[s][:, None], m)[:, 0]
+    cum_cnt = np.cumsum(np.round(cnt))
+    memory, pending, misses = 0.5, 0.0, 0
+    d = 1
+    while d < longest and misses < 2:
+        reach = int(np.searchsorted(cum_cnt, cum_cnt[d - 1] + VALUE_PAIRS)) + 1
+        hi = max(d + max(1, d // 8), reach)
+        if hi > longest:
+            break
+        lo_frame, hi_frame = np.minimum(pos + d, end), np.minimum(pos + hi, end)
+        pairs = float(np.sum(prefix_e[hi_frame] - prefix_e[lo_frame]))
+        if pairs <= 0:
+            break
+        products = values * (prefix_c[hi_frame] - prefix_c[lo_frame])
+        clusters = np.bincount(burst, weights=products)
+        rho = clusters.sum() / pairs / base
+        se = np.sqrt(np.sum(clusters**2)) / pairs / base
+        if rho > VALUE_SE * se:
+            memory += pending + rho * (hi - d)
+            pending, misses = 0.0, 0
+        else:
+            pending += rho * (hi - d)
+            misses += 1
+        d = hi
+    return memory
 
 
 @dataclass
@@ -988,6 +1137,30 @@ class _GateResult:
     pvalue: np.ndarray  # per feature, for "not autocorrelated at lags 1..h"
     by_events: np.ndarray  # True where the feature was tested through its events
     value_memory: np.ndarray  # frames the values of its events stay correlated, or NaN
+
+
+def _value_check(
+    x: np.ndarray,
+    traj: np.ndarray,
+    groups: np.ndarray,
+    h: int,
+    level: float,
+    rng: np.random.Generator,
+) -> tuple[float, float]:
+    """The value test of a feature whose most common value covers at least
+    half the frames and whose other frames take at least two values: the
+    p-value of _event_value_pvalue and, when it is below ``level``, the value
+    memory in frames (NaN otherwise, so noise cannot set a window). (1.0, NaN)
+    for any other feature.
+    """
+    values, counts = np.unique(x, return_counts=True)
+    top = int(np.argmax(counts))
+    if values.size < 3 or counts[top] < x.size / 2:
+        return 1.0, np.nan
+    events = x != values[top]
+    p = _event_value_pvalue(x, events, traj, groups, h, level, rng)
+    memory = _value_memory(x, events, traj, groups) if p < level else np.nan
+    return p, memory
 
 
 def _autocorrelation_test(
@@ -998,16 +1171,18 @@ def _autocorrelation_test(
     Features are tested with _robust_q on their normal scores zs (ranks over
     all frames), centred on each set's mean, against chi-squared with h
     degrees of freedom. With at most PERMUTATION_FRAMES frames, a p-value
-    near the threshold is replaced by a permutation p-value, permuting frames
-    within each set, because the chi-squared tail is too liberal there.
+    near the threshold is replaced by a permutation p-value, because the
+    chi-squared tail is too liberal there: from one shared null for features
+    without ties, and by permuting frames within each set for the others.
 
     A feature whose most common value covers at least half the frames, and
     whose other frames (events) are expected to fall within h frames of each
     other fewer than EVENT_PAIRS_LIMIT times, has lag sums too far from
     normal; it is tested through how far apart its events fall
-    (_coincidence_pvalue), and, when the events take many values, also
-    through the values of successive events (_event_value_pvalue), combined
-    with Bonferroni.
+    (_coincidence_pvalue), and, when the events take two or more values,
+    also through the values of successive events (_event_value_pvalue),
+    combined with Bonferroni. For such a feature on either path, a value test
+    that rejects also yields the memory of the values (_value_memory).
     """
     n, p = xs.shape
     longest = max(s.stop - s.start for s in runs(traj))
@@ -1024,6 +1199,8 @@ def _autocorrelation_test(
     labels = np.unique(groups)
     set_frames = [np.flatnonzero(groups == s) for s in labels]
     label_pairs = None
+    refine = np.zeros(p, dtype=bool)
+    tie_free = np.zeros(p, dtype=bool)
     for j in range(p):
         values, counts = np.unique(xs[:, j], return_counts=True)
         top = int(np.argmax(counts))
@@ -1033,27 +1210,33 @@ def _autocorrelation_test(
             if label_pairs is None:
                 label_pairs = _label_pairs(traj, groups, h, labels)
             expected = _expected_lag_pairs(label_pairs, set_frames, set_events)
+            varied = values.size >= 3
             if expected.sum() < EVENT_PAIRS_LIMIT:
                 by_events[j] = True
-                event_values, event_counts = np.unique(xs[events, j], return_counts=True)
-                varied = event_values.size >= 3 and event_counts.max() < events.sum() / 2
                 level = threshold / 2 if varied else threshold
                 p_pos = _coincidence_pvalue(
                     events, traj, set_frames, set_events, h, level, rng, expected
                 )
                 if varied:
-                    p_val, value_memory[j] = _event_value_pvalue(
-                        xs[:, j], events, traj, groups, h, level, rng
-                    )
+                    p_val, value_memory[j] = _value_check(xs[:, j], traj, groups, h, level, rng)
                     p_pos = min(1.0, 2.0 * min(p_pos, p_val))
                 pvalue[j] = p_pos
                 continue
+            if varied:
+                # Ljung-Box decides; the values' persistence still sets the memory.
+                value_memory[j] = _value_check(xs[:, j], traj, groups, h, threshold, rng)[1]
         if n <= PERMUTATION_FRAMES and threshold / 100 <= pvalue[j] < 10 * threshold:
-            refined = _permutation_pvalue(
-                centred[:, j], traj, set_frames, h, q[j], threshold, rng
-            )
-            if refined is not None:
-                pvalue[j] = refined
+            refine[j] = True
+            tie_free[j] = values.size == n
+    shared = np.flatnonzero(refine & tie_free)
+    if shared.size:
+        refined = _shared_null_pvalues(q[shared], traj, groups, h, threshold, rng)
+        if refined is not None:
+            pvalue[shared] = refined
+    for j in np.flatnonzero(refine & ~tie_free):
+        refined = _permutation_pvalue(centred[:, j], traj, set_frames, h, q[j], threshold, rng)
+        if refined is not None:
+            pvalue[j] = refined
     return _GateResult(pvalue=pvalue, by_events=by_events, value_memory=value_memory)
 
 
@@ -1188,32 +1371,34 @@ def _merge_estimates(a: _TauEstimate, b: _TauEstimate, use_b: np.ndarray) -> _Ta
 
 
 def _envelope(est: _TauEstimate, j: int, n: int) -> tuple[float, bool]:
-    """1/2 + sum_k |rho(k)| over the lags where it stands above noise, and
-    whether rho turns clearly negative there.
+    """1/2 + sum |rho(k)| over the lags that stand clear of noise, and whether
+    any of them is negative.
 
-    The sum takes rho in pairs, |rho(2m)| + |rho(2m+1)| (so that a period-4
-    oscillation, which is zero at every other lag, is not cut short), and
-    stops at the first pair below 4 standard errors. It measures how long
-    neighbouring frames stay related when the autocorrelation changes sign,
-    as for anticorrelated or oscillating motion, whose tau_int can be near
-    zero. Standard errors come from Bartlett's formula,
-    var(rho_k) ~ (1 + 2 sum_{i<k} rho_i^2) / n; "clearly negative" is below
-    -4 of them at some lag in the sum.
+    A lag counts when |rho(k)| exceeds 3 standard errors, from Bartlett's
+    formula var(rho_k) ~ (1 + 2 sum_{i<k} rho_i^2) / n (that formula assumes
+    the variance is the same for every frame, so its errors are too small
+    when it is not; 3 of them keep noise from counting there too). Lags are taken in
+    pairs (2m, 2m + 1), so that a period-4 oscillation, which is zero at
+    every other lag, is not cut short, and the sum stops at the first pair
+    after lag 1 with no lag that counts. It measures how long neighbouring
+    frames stay related when the autocorrelation changes sign, as for
+    anticorrelated or oscillating motion, whose tau_int can be near zero;
+    leaving out the lags lost in noise keeps a chance negative correlation
+    from asking for more than its positive mirror would.
     """
     rho = est.acov[:, j] / est.acov[0, j]
     m = rho.size // 2
     if m < 2:
         return 0.5, False
-    before = np.cumsum(np.r_[0.0, rho[1 : 2 * m - 1] ** 2])  # sum_{0<i<k} rho_i^2, k = 1..
-    se = np.sqrt((1.0 + 2.0 * before) / n)  # se[k - 1] is the error of rho_k
-    pairs = np.abs(rho[0 : 2 * m : 2]) + np.abs(rho[1 : 2 * m : 2])
-    pair_se = se[1 : 2 * m - 1 : 2]  # error of rho_{2m}, for m = 1..
-    low = np.flatnonzero(pairs[1:] < 4.0 * pair_se[: m - 1])
-    stop = int(low[0]) + 1 if low.size else m
+    lags = rho[1 : 2 * m]  # lags 1 .. 2m - 1
+    before = np.cumsum(np.r_[0.0, lags[:-1] ** 2])
+    counts = np.abs(lags) > 3.0 * np.sqrt((1.0 + 2.0 * before) / n)
+    pair_counts = counts[1::2][: m - 1] | counts[2::2][: m - 1]  # lags (2, 3), (4, 5), ...
+    quiet = np.flatnonzero(~pair_counts)
+    stop = int(quiet[0]) + 1 if quiet.size else m
     last = 2 * stop - 1
-    lags = rho[1 : last + 1]
-    negative = bool(np.any(lags < -4.0 * se[:last]))
-    return float(pairs[:stop].sum() - 0.5), negative
+    total = 0.5 + float(np.abs(lags[:last])[counts[:last]].sum())
+    return total, bool(np.any(counts[:last] & (lags[:last] < 0)))
 
 
 def _indicator_sizes(
@@ -1281,9 +1466,12 @@ class SplitReport:
     memory : (n_features,) array
         How many frames each feature's neighbours stay related, the quantity
         the window is built from: tau_int, unless the feature's ranks stay
-        correlated much longer, or its autocorrelation changes sign (see
-        ``validate_split``). To build a split that passes, use
-        ``gap >= gap_factor * (max memory - 1/2)``, or ``gap = report.window``.
+        correlated much longer, its autocorrelation changes sign, or, for a
+        feature that sits at one value most of the time, the values it takes
+        otherwise stay correlated much longer (see ``validate_split``). Only
+        autocorrelated features set the window. To rebuild a split that
+        failed on leakage, use a gap of at least ``window``, for example
+        ``4 * window / 3`` for a margin.
     """
 
     passed: bool
@@ -1372,13 +1560,16 @@ def validate_split(
         least half the frames and whose other frames (events) are too few
         for Ljung-Box is tested by how often its events fall within 10
         frames of each other, against placing each set's events at random
-        among its frames, and, if the events take many values, by whether
-        successive events have similar values. A feature's memory is its
-        tau_int, unless the tau_int of its ranks is more than 1.25 times
-        longer (heavy-tailed noise can hide correlation from tau_int), or
-        its autocorrelation turns clearly negative and 1/2 + sum |rho(k)| is
-        more than 1.25 times longer (anticorrelated or oscillating motion,
-        whose tau_int can be near zero). The autocorrelated feature with the
+        among its frames, and, if the events take two or more values, by
+        whether successive events have similar values. A feature's memory is
+        its tau_int, unless one of these is more than 1.25 times longer: the
+        tau_int of its ranks (heavy-tailed noise can hide correlation from
+        tau_int); 1/2 + sum |rho(k)| over the lags clear of noise, when one of
+        them is negative (anticorrelated or oscillating motion, whose tau_int
+        can be near zero); or, for a feature that sits at one value at least
+        half the time and whose other values pass the persistence test, how
+        long those values stay correlated, measured over frame distances. The
+        autocorrelated feature with the
         longest memory sets ``window = round(gap_factor * (memory - 1/2))``;
         ``memory - 1/2`` is 0 for uncorrelated data. No test frame may have
         a train frame within ``window`` frames in the same trajectory.
@@ -1474,6 +1665,7 @@ def validate_split(
     est_all = _estimate_tau(both, ts, gs)
     est, est_z = _columns(est_all, xcols), _columns(est_all, zcols)
     use_cut = np.zeros(n_features, dtype=bool)
+    cut_reasons = {}
     if long_run.any():
         keep = ~long_run
         kept = np.flatnonzero(keep)
@@ -1481,18 +1673,34 @@ def validate_split(
         cut = (xs[keep], piece, gs[keep], np.cumsum(keep) - 1)
         est_cut_all = _estimate_tau(both[keep], piece, gs[keep])
         est_cut, est_cut_z = _columns(est_cut_all, xcols), _columns(est_cut_all, zcols)
-        unreliable = _unreliable_reasons(est_cut)
-        for j in range(n_features):
-            use_cut[j] = (
-                j not in unreliable
-                and not est_cut.zero[j]
-                and not est_cut.from_blocks[j]
-                and np.isfinite(est.tau[j])
-                and est.tau[j] > GAP_RATIO * max(est_cut.tau[j], 0.5)
+        # Cutting a trajectory at one or two gaps costs its pieces little, so a
+        # cut estimate is then trusted even if short pieces make it warn. Cut at
+        # many gaps (buffers between chunks), the pieces can be too short to
+        # measure tau_int at all, so the cut estimate must then raise no warning.
+        starts = np.flatnonzero(long_run & ~np.r_[False, long_run[:-1]])
+        few = np.unique(ts[starts], return_counts=True)[1].max() <= 2
+        cut_reasons = _unreliable_reasons(est_cut)
+
+        def switch(full, part, part_reasons):
+            return np.array(
+                [
+                    (few or j not in part_reasons)
+                    and not part.zero[j]
+                    and not part.from_blocks[j]
+                    and np.isfinite(full.tau[j])
+                    and full.tau[j] > GAP_RATIO * max(part.tau[j], 0.5)
+                    for j in range(n_features)
+                ]
             )
+
+        use_cut = switch(est, est_cut, cut_reasons)
+        # The ranks get their own decision: heavy tails can hide a level change
+        # in a gap from x but not from its ranks.
+        use_cut_z = use_cut | switch(est_z, est_cut_z, _unreliable_reasons(est_cut_z))
         if use_cut.any():
             est = _merge_estimates(est, est_cut, use_cut)
-            est_z = _merge_estimates(est_z, est_cut_z, use_cut)
+        if use_cut_z.any():
+            est_z = _merge_estimates(est_z, est_cut_z, use_cut_z)
 
     used = np.concatenate([train_idx, test_idx])
     varying = np.ptp(x[used], axis=0) > 0
@@ -1514,17 +1722,33 @@ def validate_split(
     active = varying & ~est.zero
     est.zero = ~active
     reasons = {j: r for j, r in _unreliable_reasons(est).items() if not use_cut[j]}
-    _warn_unreliable(est, feature_names, stacklevel=2, reasons=reasons)
+    reasons.update({j: r for j, r in cut_reasons.items() if use_cut[j] and active[j]})
+    _warn_unreliable(est, feature_names, stacklevel=2, reasons=dict(sorted(reasons.items())))
 
     threshold = alpha / n_features
     gate = _autocorrelation_test(xs, zs, ts, gs, threshold)
     ac_pvalue = np.where(varying, gate.pvalue, np.nan)
     autocorrelated = active & (gate.pvalue < threshold)
+    # The values' memory, like tau_int, must not count a level change inside
+    # a discarded gap: with long gaps it is measured again with them cut out.
+    value_memory = gate.value_memory.copy()
+    if long_run.any() and np.isfinite(value_memory).any():
+        x_cut, t_cut, g_cut, _ = cut
+        h_cut = min(LJUNG_BOX_LAGS, max(s.stop - s.start for s in runs(t_cut)) - 1)
+        rng = np.random.default_rng(0)
+        for j in np.flatnonzero(np.isfinite(value_memory)):
+            level = threshold / 2 if gate.by_events[j] else threshold
+            part = np.nan
+            if h_cut >= 1:
+                part = _value_check(x_cut[:, j], t_cut, g_cut, h_cut, level, rng)[1]
+            if use_cut[j] or not np.isfinite(part) or value_memory[j] > GAP_RATIO * max(part, 0.5):
+                value_memory[j] = part
 
     # How long each feature's neighbours stay related: tau_int, unless its
     # ranks stay correlated much longer (heavy-tailed noise hides correlation
-    # from tau_int), or its autocorrelation changes sign (anticorrelated or
-    # oscillating motion, whose tau_int can be near zero).
+    # from tau_int), its autocorrelation changes sign (anticorrelated or
+    # oscillating motion, whose tau_int can be near zero), or the values it
+    # takes away from its most common value stay correlated much longer.
     memory = tau.copy()
     source = np.zeros(n_features, dtype=int)
     for j in np.flatnonzero(active):
@@ -1537,12 +1761,31 @@ def validate_split(
             envelope, negative = _envelope(est_z, j, len(xs))
             if negative:
                 options.append((envelope, 3))
-        if np.isfinite(gate.value_memory[j]):
-            options.append((float(gate.value_memory[j]), 4))
+        if np.isfinite(value_memory[j]):
+            options.append((float(value_memory[j]), 4))
         if options:
             longest, which = max(options)
             if longest > MEMORY_RATIO * max(tau[j], 0.5):
                 memory[j], source[j] = longest, which
+    # A memory longer than tau_int needs the same length of data to be trusted.
+    lengths = np.array([s.stop - s.start for s in span_segments])
+    limit = 1.0 / MIN_TAUS_PER_TRAJECTORY
+    short = [
+        j
+        for j in np.flatnonzero(autocorrelated & (source > 0))
+        if np.minimum(lengths, memory[j] - 0.5).sum() / lengths.sum() > limit
+    ]
+    if short:
+        worst = max(short, key=lambda j: memory[j])
+        warnings.warn(
+            f"the trajectories are too short to measure the memory of feature(s) "
+            f"{list_some(feature_names[j] for j in short)}, which is longer than their tau_int: "
+            f"for {feature_names[worst]}, {_MEMORY_WORDS[source[worst]]} {memory[worst]:.1f} "
+            f"frames, and more than {limit:.0%} of the frames lie within "
+            "that of the start of their trajectory. Treat it as a lower bound.",
+            DiagnosticWarning,
+            stacklevel=2,
+        )
 
     failures = []
     limiting = None
@@ -1561,7 +1804,7 @@ def validate_split(
         limiting = feature_names[slowest]
         measure = f"tau_int = {tau[slowest]:.1f} frames"
         if source[slowest]:
-            measure += f", but {_MEMORY_WORDS[source[slowest]]} {memory[slowest]:.1f}"
+            measure += f", but {_MEMORY_WORDS[source[slowest]]} {memory[slowest]:.1f} frames"
         failures.append(
             f"{_percent(adjacent)} of test frames have a train frame within {window} "
             f"frame(s), which is {gap_factor:g} correlation times of "

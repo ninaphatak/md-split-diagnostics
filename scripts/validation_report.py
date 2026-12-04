@@ -181,6 +181,14 @@ def sparse_sets():
     print()
 
 
+def bursts(g, n):
+    """Zero except 20 bursts of 5 frames, each at its own independent level."""
+    x = np.zeros(n)
+    for start in g.choice(n - 5, 20, replace=False):
+        x[start : start + 5] = 1 + g.exponential() + 0.1 * g.normal(size=5)
+    return x
+
+
 def independent_frames():
     print("### Random splits of independent frames: share failed over 200 repeats\n")
     print("| features | frames | failed | of which on leakage |")
@@ -233,6 +241,54 @@ def markov_flag(n, on, lag1, g):
     return flag
 
 
+def episodes(g, n, mean_on, mean_off):
+    """A two-state on/off chain with the given mean dwell times, in frames."""
+    on = np.zeros(n, dtype=bool)
+    on[0] = g.random() < mean_on / (mean_on + mean_off)
+    u = g.random(n)
+    for t in range(1, n):
+        on[t] = (u[t] >= 1 / mean_on) if on[t - 1] else (u[t] < 1 / mean_off)
+    return on
+
+
+def bursty_features():
+    print("### Features that are zero except in bursts: share of 50 honest blocked splits failed\n")
+    print("| feature | frames | gap | failed | median window |")
+    print("| --- | --- | --- | --- | --- |")
+
+    def levels(g):  # 20 bursts of 5 frames, each at its own independent level
+        return bursts(g, 20_000)
+
+    def energy(g):  # bursts of about 3 frames, 2% of the time, one level per burst
+        on = episodes(g, 20_000, 3, 147)
+        x = np.zeros(20_000)
+        starts = np.flatnonzero(on & ~np.r_[False, on[:-1]])
+        ends = np.flatnonzero(on & ~np.r_[on[1:], False]) + 1
+        for a, b in zip(starts, ends, strict=True):
+            x[a:b] = g.normal(2, 1) + 0.05 * g.normal(size=b - a)
+        return x
+
+    def slow(g):  # episodes of about 20 frames every 220, values AR(1) 0.99 in real time
+        on = episodes(g, 20_000, 20, 200)
+        return np.where(on, 2 + ar1(0.99, 20_000, seed=int(g.integers(1 << 30)))[:, 0], 0.0)
+
+    kinds = (
+        ("20 bursts of 5 frames at independent levels", levels, 50),
+        ("bursts of about 3 frames, one level each (2% of frames)", energy, 50),
+        ("episodes of about 20 frames, values AR(1) 0.99 (tau_int 99.5)", slow, 400),
+    )
+    for label, make, gap in kinds:
+        failed, windows = 0, []
+        for s in range(50):
+            g = np.random.default_rng(40_000 + s)
+            x = np.column_stack([make(g), g.normal(size=(20_000, 4))])
+            report = validate_split(x, *blocked_split(20_000, 0.2, gap=gap))
+            failed += not report.passed
+            windows.append(report.window)
+        print(f"| {label} | 20000 | {gap} | {failed / 50:.0%} | {np.median(windows):.0f} |")
+    print()
+
+
 def leaky_frames():
     print("### Random splits that leak: share caught over 50 repeats\n")
     print("| features | frames | caught | median window |")
@@ -266,6 +322,11 @@ def leaky_frames():
     def short(g, s):
         return ar1(0.6, 100, n_features=3, seed=s), None
 
+    def two_state_values(g, s):
+        state = np.cumsum(g.random(3000) < 0.005) % 2 == 1  # tau_int about 100
+        x = np.where(g.random(3000) < 0.6, 0.0, np.where(state, 2.0, 1.0))
+        return np.column_stack([x, g.normal(size=(3000, 9))]), None
+
     kinds = (
         ("3 Gaussian, trajectories at different levels (10 x 500)", stuck),
         ("3 binary, trajectories at 2% or 30% ones (10 x 500)", stuck_flags),
@@ -275,6 +336,7 @@ def leaky_frames():
         ("oscillation, period 4, damping 0.98", oscillating),
         ("AR(1) 0.95 under Cauchy noise", heavy_noise),
         ("3 AR(1) 0.6", short),
+        ("zero 60% of the time, else a slow two-state value, + 9 Gaussian", two_state_values),
     )
     for label, make in kinds:
         caught, windows = 0, []
@@ -320,4 +382,5 @@ if __name__ == "__main__":
     sparse_sets()
     independent_frames()
     leaky_frames()
+    bursty_features()
     alanine()

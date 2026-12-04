@@ -39,16 +39,23 @@ if not report.passed:
     print(report.limiting_feature, report.reason)
 ```
 
-`validate_split` asks for 3 correlation times between train and test; a gap of
-4 leaves a margin, since the correlation time is itself an estimate.
-`np.nanmax` skips features that never vary, whose `tau_int` is NaN.
+`validate_split` asks for 3 correlation times between train and test, so a
+gap of 4 `tau_int` usually leaves a margin. `np.nanmax` skips features that
+never vary, whose `tau_int` is NaN.
 
 A feature's correlation time, its memory in `report.memory`, is usually its
-`tau_int`, but it can be longer: when the feature's ranks stay correlated for
-longer (heavy-tailed noise can hide a slow motion from `tau_int`), or when its
-autocorrelation changes sign. Alanine dipeptide's `cos_phi` alone has
-`tau_int` = 65 frames but a memory of 103. If the split fails on leakage,
-rebuild it with `gap=4 * np.nanmax(report.memory)`.
+`tau_int`, but it can be longer: when its ranks stay correlated for longer
+(heavy-tailed noise can hide a slow motion from `tau_int`), when its
+autocorrelation changes sign, or when a feature that sits at one value most of
+the time has other values that stay correlated for longer. Alanine dipeptide's
+`cos_phi` alone has `tau_int` = 65 frames but a memory of 103, so 4 `tau_int`
+is too short for it. If a split fails on leakage, rebuild it with a gap a
+third longer than the window the report asked for:
+
+```python
+if report.adjacent_fraction > 0:  # failed on leakage
+    train_idx, test_idx = blocked_split(len(X), test_frac=0.2, gap=4 * report.window / 3)
+```
 
 For several trajectories, concatenate them and pass `traj_ids`, an integer
 label per frame. Every function then keeps lags, gaps and neighbourhoods inside
@@ -58,7 +65,8 @@ Bad input fails loudly: NaN or infinite values, interleaved trajectories,
 fractional or out-of-range indices raise a `ValueError` that says how to fix
 them. Many results that may not be trustworthy come with a
 `DiagnosticWarning`: for example, a correlation time from trajectories too
-short to measure it (for one trajectory, shorter than 50 correlation times).
+short to measure it (for one trajectory, shorter than about 50 correlation
+times).
 No warning is not a guarantee; see the limits below.
 
 ## Example: alanine dipeptide
@@ -136,11 +144,13 @@ results and with emcee and pymbar, and cites the methods. In brief:
   (one standard deviation).
 - **Leakage check.** Random splits of independent frames fail on leakage in
   at most about 5% of cases (the test's level), whether there is one
-  trajectory or a hundred short ones, the trajectories differ in spread, or the
-  features are heavy-tailed, binary, counts or mostly zero. Random splits that
-  leak are caught in the tests: trajectories stuck at different levels,
-  persistent contacts, slow values of a feature that is mostly zero, and
-  anticorrelated, oscillating or heavy-tailed features.
+  trajectory or a hundred short ones, symmetric features differ in spread
+  between trajectories, or the features are heavy-tailed, binary, counts or
+  mostly zero. Random splits that leak are caught in the tests: trajectories
+  stuck at different levels, persistent contacts, slow values of a feature
+  that is mostly zero, and anticorrelated, oscillating or heavy-tailed
+  features. Honest blocked splits of features that are zero except in short
+  bursts pass.
 - **Distribution-shift check.** For Gaussian-like features it is conservative:
   it almost never flagged a stationary blocked split, including sets that use
   only every 10th frame, and with slow features it can miss moderate shifts.
@@ -184,9 +194,10 @@ A split passes when both checks pass.
    random, and by whether their values persist. So independent frames need no
    gap, except when a feature passes the test by chance. A feature's memory is
    its `tau_int`, unless its ranks stay correlated more than 1.25 times
-   longer, its autocorrelation changes sign and `1/2 + sum |rho(k)|` is that
-   much longer, or the values it takes away from its usual value stay
-   correlated that much longer.
+   longer, its autocorrelation changes sign and `1/2 + sum |rho(k)|` over the
+   lags clear of noise is that much longer, or the values it takes away from
+   its usual value pass the persistence test and stay correlated that much
+   longer, measured over frame distances.
 2. **Distribution shift.** Each feature's train and test distributions are
    compared with a two-sample KS test. Correlated frames make the ordinary
    p-value far too small, so the test uses each set's effective sample size
@@ -225,7 +236,7 @@ long correlation time that would hide it.
 - Estimating `tau_int` needs trajectories much longer than `tau_int` itself. A
   `DiagnosticWarning` says when more than 2% of the frames lie within
   `tau_int - 1/2` frames of the start of their trajectory (for one trajectory,
-  when it is shorter than 50 `tau_int`), or when the trajectory ends cost more
+  when it is shorter than 50 (`tau_int` - 1/2) frames), or when the trajectory ends cost more
   than 5% of `tau_int` at the lags summed (short trajectories next to long
   ones, or a slow tail). It also warns when the autocorrelation never decayed
   to noise. A process slower than your trajectories cannot be detected from
@@ -243,6 +254,17 @@ long correlation time that would hide it.
 - On short single trajectories, centring train and test on their own means
   biases `tau_int` low (about 7% on average at 50-75 `tau_int`, more on some
   draws); use a `gap_factor` of 4 or more there.
+- Ranks over all frames treat a difference of spread between trajectories as
+  a difference of level when a feature is skewed (distances, energies,
+  counts): a wider spread also moves the median. Random splits of such data
+  then fail, as for trajectories stuck at different levels, even when the
+  frames are independent within each trajectory; for symmetric features they
+  pass.
+- A feature that sits at one value most of the time gets a memory from how
+  long its other values stay correlated over frame distances, but
+  correlations carried only from one burst of events to the next count only
+  when they stand clear of noise. Weak correlations between separate
+  episodes, such as 0.1-0.4 across 100-200 frames, can be missed.
 - A feature that changes sign quickly (anticorrelated or oscillating) gets a
   memory of `1/2 + sum |rho(k)|`. For an oscillation, that is shorter than the
   time its envelope takes to decay (about half of it for a period of 4 frames),

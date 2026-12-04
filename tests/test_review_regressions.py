@@ -587,3 +587,173 @@ def test_docstring_states_the_end_loss_limit():
     from md_split_diagnostics.diagnostics import MIXED_LOSS_LIMIT
 
     assert f"{MIXED_LOSS_LIMIT:.0%}" in integrated_autocorrelation_time.__doc__
+
+
+# --- Fourth review: problems found in the third round of fixes ---
+
+
+def _quiet_report(*args, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DiagnosticWarning)
+        return validate_split(*args, **kwargs)
+
+
+@pytest.mark.parametrize("n_traj, length", [(100, 20), (50, 20)])
+def test_many_short_trajectories_of_independent_frames_need_no_gap(n_traj, length):
+    # Ranks taken within each trajectory sum to a fixed value, which biased
+    # every lag by about -1/(m - 1): 44% of these random splits failed.
+    leaks = 0
+    for s in range(30):
+        x = np.random.default_rng(110_000 + s).normal(size=(n_traj * length, 50))
+        traj_ids = np.repeat(np.arange(n_traj), length)
+        report = _quiet_report(x, *random_split(len(x), 0.2, seed=s), traj_ids=traj_ids)
+        leaks += report.adjacent_fraction > 0
+    assert leaks <= 3
+
+
+def test_trajectories_stuck_at_different_levels_leak():
+    # Within-trajectory ranks removed the levels, so these random splits passed.
+    rng = np.random.default_rng(0)
+    traj_ids = np.repeat(np.arange(10), 500)
+    levels = np.repeat(rng.normal(size=(10, 3)), 500, axis=0)
+    x = levels + rng.normal(size=(5000, 3))
+    # The levels never decay within a trajectory, which also draws a warning.
+    report = _quiet_report(x, *random_split(5000, 0.2, seed=0), traj_ids=traj_ids)
+    assert not report.passed and report.window > 0
+    occupancy = np.repeat(rng.choice([0.02, 0.3], (10, 3)), 500, axis=0)
+    flags = (rng.random(occupancy.shape) < occupancy) * 1.0
+    report = _quiet_report(flags, *random_split(5000, 0.2, seed=1), traj_ids=traj_ids)
+    assert not report.passed and report.window > 0
+
+
+def test_strided_train_next_to_a_dense_test_set():
+    # The frames skipped by the strided set were judged against the spacing of
+    # the dense one, given their own means, and tau_int halved: this leaky
+    # split passed, and honest ones failed the shift check.
+    x = ar1(SLOW, 20_000, seed=0)
+    report = validate_split(x, np.arange(0, 15_801, 100), np.arange(16_000, 20_000))
+    assert not report.passed and report.tau_int[0] > 60
+    failures = 0
+    honest = (np.arange(0, 14_901, 100), np.arange(16_000, 20_000))
+    for s in range(20):
+        x = ar1(SLOW, 20_000, n_features=5, seed=500 + s)
+        failures += not validate_split(x, *honest).passed
+    assert failures <= 2
+
+
+@pytest.mark.parametrize("chunk, buffer", [(150, 150), (100, 100), (300, 200)])
+def test_buffers_between_chunks_do_not_hide_leakage(chunk, buffer):
+    # Each buffer got its own mean, and that lowered tau_int by 40-90%.
+    x = ar1(SLOW, 20_000, seed=1)
+    labels = np.resize([0] * chunk + [-1] * buffer + [1] * chunk + [-1] * buffer, 20_000)
+    report = validate_split(x, np.flatnonzero(labels == 0), np.flatnonzero(labels == 1))
+    assert not report.passed
+    assert report.tau_int[0] == pytest.approx(ar1_tau_int(SLOW), rel=0.25)
+
+
+def test_a_transient_inside_a_long_gap_does_not_fail_an_honest_split():
+    for seed in range(5):
+        x = ar1(0.9, 20_000, seed=seed)[:, 0]
+        x[6000:10_000] += 2.0
+        train = np.r_[np.arange(6000), np.arange(10_000, 14_000)]
+        assert validate_split(x, train, np.arange(15_000, 20_000)).passed
+
+
+@pytest.mark.parametrize("zeros, phi", [(0.55, 0.99), (0.9, 0.995)])
+def test_slow_values_of_a_feature_that_is_mostly_zero_leak(zeros, phi):
+    # Only where the non-zero frames fell was tested, so these leaky splits passed.
+    for s in range(3):
+        rng = np.random.default_rng(s)
+        values = 2.0 + ar1(phi, 4000, n_features=3, seed=10 + s)
+        x = np.where(rng.random((4000, 3)) < zeros, 0.0, values)
+        report = validate_split(x, *random_split(4000, 0.2, seed=s))
+        assert not report.passed and report.window > 0
+
+
+def _markov_flag(n, on, lag1, rng):
+    up, down = on * (1 - lag1), (1 - on) * (1 - lag1)
+    flag = np.zeros(n)
+    flag[0] = rng.random() < on
+    u = rng.random(n)
+    for t in range(1, n):
+        flag[t] = (u[t] >= down) if flag[t - 1] else (u[t] < up)
+    return flag
+
+
+def test_persistent_dense_contact_is_caught():
+    # Events this dense are less variable than a Poisson count, so its tail
+    # hid the persistence: 11 of 30 such random splits passed.
+    for s in range(10):
+        rng = np.random.default_rng(s)
+        x = np.column_stack([_markov_flag(300, 0.5, 0.5, rng), rng.normal(size=(300, 49))])
+        report = _quiet_report(x, *random_split(300, 0.2, seed=s))
+        assert not report.passed and report.limiting_feature == "f0"
+
+
+def test_independent_dense_binary_features_need_no_gap():
+    # |z| is affine in z for two values, so adding its Ljung-Box statistic to
+    # z's counted the same evidence twice (12 times too many rejections).
+    leaks = 0
+    for s in range(20):
+        rng = np.random.default_rng(120_000 + s)
+        x = (rng.random((5000, 50)) < 0.45) * 1.0
+        traj_ids = np.repeat(np.arange(4), 1250)
+        report = validate_split(
+            x, *random_split(5000, 0.2, seed=s), traj_ids=traj_ids, gap_factor=10
+        )
+        leaks += report.adjacent_fraction > 0
+    assert leaks <= 2
+
+
+def test_alternating_feature_sets_a_window_at_100_frames():
+    caught = 0
+    for s in range(10):
+        x = (-1.0) ** np.arange(100) + 0.3 * np.random.default_rng(s).normal(size=100)
+        report = _quiet_report(x, *random_split(100, 0.2, seed=s))
+        caught += not report.passed and report.window > 0
+    assert caught >= 8
+
+
+def test_memory_message_appears_only_when_memory_is_much_longer():
+    # Noise made the ranks look "correlated for 10.5" next to tau_int = 10.5.
+    for s in range(10):
+        report = validate_split(ar1(0.9, 5000, seed=s), *random_split(5000, 0.2, seed=s))
+        assert not report.passed and ", but" not in report.reason
+        assert report.memory[0] == report.tau_int[0]
+
+
+def test_tau_floor_is_documented_and_applied():
+    tau = integrated_autocorrelation_time(ar1(-0.9, 10_000, seed=0))[0]
+    assert tau == pytest.approx(1 / (2 * np.log10(10_000)))
+    assert "1 / (2 log10 n)" in integrated_autocorrelation_time.__doc__
+
+
+def test_independent_frames_in_short_trajectories_do_not_warn():
+    x = np.random.default_rng(0).normal(size=(40_000, 2))
+    integrated_autocorrelation_time(x, np.repeat(np.arange(2000), 20))  # a warning is an error
+
+
+def test_validate_split_needs_a_feature():
+    with pytest.raises(ValueError, match="no feature columns"):
+        validate_split(np.zeros((10, 0)), [0, 1, 2], [8, 9])
+
+
+def test_unsplittable_trajectories_get_advice_that_can_be_followed():
+    with pytest.raises(ValueError, match="leave it out") as caught:
+        blocked_split(101, 0.2, traj_ids=[0] * 100 + [1])
+    assert "raise test_frac" not in str(caught.value)
+    with pytest.raises(ValueError, match="lower gap to at most 1"):
+        blocked_split(3, 0.1, gap=5)
+    with pytest.raises(ValueError, match="lower gap to at most 3"):
+        blocked_split(2005, 0.05, gap=10, traj_ids=np.repeat([0, 1, 2], [1000, 1000, 5]))
+
+
+def test_many_trajectories_with_gaps_stay_fast():
+    import time
+
+    traj_ids = np.repeat(np.arange(5000), 100)
+    x = np.random.default_rng(0).normal(size=(500_000, 2))
+    split = blocked_split(500_000, 0.1, gap=55, traj_ids=traj_ids)
+    start = time.perf_counter()
+    validate_split(x, *split, traj_ids=traj_ids)
+    assert time.perf_counter() - start < 10

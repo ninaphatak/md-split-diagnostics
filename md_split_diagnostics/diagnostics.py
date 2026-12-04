@@ -39,11 +39,12 @@ __all__ = [
 
 # Our rule of thumb for a trustworthy tau_int: a trajectory at least 50 tau_int
 # long. In general, a feature is flagged when more than 1/50 of the frames lie
-# within one tau_int of the start of their trajectory; for a single trajectory
-# that is exactly "shorter than 50 tau_int", and it also catches many short
-# trajectories next to a long one, which bias the pooled estimate low. emcee's
-# default check is stricter: 50 of its own tau, which is 100 tau_int in this
-# package's convention.
+# within tau_int - 1/2 frames (its correlation beyond that of independent
+# frames) of the start of their trajectory; for a single trajectory that is
+# "shorter than 50 (tau_int - 1/2)", and it also catches many short
+# trajectories next to a long one, which bias the pooled estimate low, while
+# independent frames never trip it. emcee's default check is stricter: 50 of
+# its own tau, which is 100 tau_int in this package's convention.
 MIN_TAUS_PER_TRAJECTORY = 50
 
 # A block average is trusted when its blocks are at least this many tau_int long.
@@ -68,15 +69,32 @@ UNCAP_RATIO = 1.25
 # autocorrelated at all before it may set a leakage window.
 LJUNG_BOX_LAGS = 10
 
-# Discrete features with at most this many frames away from their most common
-# value get the coincidence test instead of Ljung-Box.
-MAX_EVENTS = 2000
+# A feature whose most common value covers at least half the frames is tested
+# through its events (the other frames) when fewer than this many pairs of
+# events are expected within LJUNG_BOX_LAGS frames of each other: with fewer,
+# its Ljung-Box lag sums are too far from normal (32 times too many
+# rejections at 100 expected pairs, 2 times at 500).
+EVENT_PAIRS_LIMIT = 5000
 
-# A long gap gets its own centring mean when that lowers tau_int by more than this.
+# Up to this many frames, a Ljung-Box p-value near the threshold is replaced by
+# a permutation p-value; the chi-squared tail is too liberal there (3 times
+# too many rejections at 1e-3 for 100 frames).
+PERMUTATION_FRAMES = 1000
+
+# Simulated p-values stop once this many draws reach the observed statistic
+# (Besag and Clifford 1991), and within this many elementary operations.
+EXCEEDANCES = 20
+SIMULATION_WORK = 1e9
+
+# A long gap is cut out of the estimate when that lowers tau_int by more than this.
 GAP_RATIO = 1.5
 
-# Runs of frames in neither set up to this long, or this many times the median
-# spacing of the used frames, are centred with the set they follow.
+# An alternative measure of how long neighbouring frames stay related replaces
+# tau_int as a feature's memory when it is this much longer.
+MEMORY_RATIO = 1.25
+
+# Runs of frames in neither set longer than both of these (the second times the
+# median spacing of the frames around them) are long gaps.
 ABSORB_MIN = 50
 ABSORB_SPACINGS = 5
 
@@ -319,7 +337,9 @@ def _estimate_tau(
     )
 
 
-def _warn_unreliable(est: _TauEstimate, names: list[str], stacklevel: int) -> None:
+def _warn_unreliable(
+    est: _TauEstimate, names: list[str], stacklevel: int, reasons: dict | None = None
+) -> None:
     """Emit DiagnosticWarnings for replaced estimates and too-short trajectories."""
     stacklevel += 1
     if est.from_blocks.any():
@@ -338,9 +358,10 @@ def _warn_unreliable(est: _TauEstimate, names: list[str], stacklevel: int) -> No
             )
         else:
             cause = (
-                "Geyer's sum stopped at the first non-positive pair of autocorrelations. "
-                "This happens when the autocorrelation oscillates, for example when frames "
-                "resolve vibrations."
+                "Geyer's sum stopped at the first non-positive pair of autocorrelations, "
+                "before a slower component was summed. An oscillating autocorrelation does "
+                "this (when frames resolve vibrations, say), and so can noise when a slow "
+                "component carries little of the variance."
             )
         warnings.warn(
             f"for feature(s) {list_some(names[j] for j in cols)}, averaging over blocks of "
@@ -358,7 +379,8 @@ def _warn_unreliable(est: _TauEstimate, names: list[str], stacklevel: int) -> No
             DiagnosticWarning,
             stacklevel=stacklevel,
         )
-    reasons = _unreliable_reasons(est)
+    if reasons is None:
+        reasons = _unreliable_reasons(est)
     if reasons:
         cols = list(reasons)
         worst = cols[int(np.argmax(np.nan_to_num(est.tau[cols], nan=-1.0)))]
@@ -376,9 +398,10 @@ def _unreliable_reasons(est: _TauEstimate) -> dict[int, str]:
     """Why each feature's tau_int cannot be trusted, if it cannot.
 
     Two tests measure what the trajectory ends cost the sum. First, the share
-    of frames within one tau_int of the start of their trajectory,
-    sum_i min(m_i, tau) / n, must not exceed 1/50; for one trajectory that is
-    the rule that it be at least 50 tau_int long. Second, short trajectories
+    of frames within tau_int - 1/2 frames of the start of their trajectory,
+    sum_i min(m_i, tau - 1/2) / n, must not exceed 1/50; for one trajectory
+    that is the rule that it be at least 50 (tau_int - 1/2) long, and
+    independent frames (tau_int = 1/2) never trip it. Second, short trajectories
     next to long ones shrink the long lags they cannot reach: each lag k of
     the estimator is divided by all n frames, but short trajectories supply
     fewer pairs than one trajectory of n frames would, so the sum loses about
@@ -386,29 +409,34 @@ def _unreliable_reasons(est: _TauEstimate) -> dict[int, str]:
     not exceed MIXED_LOSS_LIMIT of tau_int. It is zero for one trajectory, so
     noise at long lags cannot trip it there, and it catches slow tails of any
     shape that the sum reached, including in trajectories of equal length.
+    A block-average value is checked by the first test too, and by whether
+    its blocks were at least MIN_BLOCK_TAUS tau_int long.
     """
     reasons = {}
     n = est.lengths.sum()
     limit = 1.0 / MIN_TAUS_PER_TRAJECTORY
     for j in np.flatnonzero(~est.zero):
         tau = est.tau[j]
-        if est.from_blocks[j]:
-            if est.block_size < MIN_BLOCK_TAUS * tau:
-                reasons[j] = (
-                    f"the block average used blocks of only {est.block_size} frames, "
-                    f"fewer than {MIN_BLOCK_TAUS} tau_int"
-                )
+        if est.from_blocks[j] and est.block_size < MIN_BLOCK_TAUS * tau:
+            reasons[j] = (
+                f"the block average used blocks of only {est.block_size} frames, "
+                f"fewer than {MIN_BLOCK_TAUS} tau_int"
+            )
             continue
-        if not est.truncated[j]:
+        if not est.from_blocks[j] and not est.truncated[j]:
             reasons[j] = "its autocorrelation had not decayed to noise within the trajectories"
             continue
-        near_start = float(np.minimum(est.lengths, tau).sum() / n)
+        excess = max(float(tau) - 0.5, 0.0)
+        near_start = float(np.minimum(est.lengths, excess).sum() / n)
         if near_start > limit:
             reasons[j] = (
-                f"{near_start:.1%} of the frames lie within one tau_int of the start of their "
-                f"trajectory, more than the {limit:.0%} allowed (for one trajectory, that "
-                f"means it is shorter than {MIN_TAUS_PER_TRAJECTORY} tau_int)"
+                f"{near_start:.1%} of the frames lie within {excess:.1f} frames (tau_int - 1/2) "
+                f"of the start of their trajectory, more than the {limit:.0%} allowed (for one "
+                f"trajectory, that means it is shorter than {MIN_TAUS_PER_TRAJECTORY} "
+                "(tau_int - 1/2))"
             )
+            continue
+        if est.from_blocks[j]:
             continue
         k = int(est.last_lag[j])
         if k < 1 or tau <= 0:
@@ -488,8 +516,7 @@ def integrated_autocorrelation_time(
         Sokal's automatic window (Sokal 1997): the smallest M with
         M >= c * tau_int(M), with c = 5 unless given. It works well for a
         single positively correlated time scale, but it can stop far too
-        early when a fast process dominates the variance (docs/validation.md),
-        and for anticorrelated data it returns about 0.
+        early when a fast process dominates the variance (docs/validation.md).
 
     Both rules can stop early when the autocorrelation oscillates, for
     example when frames are saved finely enough to resolve vibrations. As a
@@ -507,8 +534,13 @@ def integrated_autocorrelation_time(
     lag are summed over trajectories and divided by the total number of
     frames. Every trajectory is centred on the mean of the whole data set,
     so trajectories that sit at different levels show up as a long
-    correlation time rather than being hidden. Estimates below zero are
-    raised to zero.
+    correlation time rather than being hidden.
+
+    Every estimate is at least 1 / (2 log10 n), with n the number of frames,
+    as Stan caps its effective sample size at n log10 n: an anticorrelated
+    feature, whose true tau_int can be near zero, never gets an error bar of
+    zero. For strongly anticorrelated data the floor is above the true
+    value, so error bars from it are conservative.
 
     The estimate is only trustworthy when the trajectories are much longer
     than tau_int; see the Warns section. A process slower than the
@@ -528,7 +560,7 @@ def integrated_autocorrelation_time(
     Returns
     -------
     tau : (n_features,) float array
-        NaN for a feature that never varies.
+        At least 1 / (2 log10 n_frames); NaN for a feature that never varies.
 
     Warns
     -----
@@ -536,8 +568,9 @@ def integrated_autocorrelation_time(
         If a feature never varies; if the block-average cross-check replaced
         the sum, or the monotone step was dropped; or if the trajectories are
         too short for the estimate: more than 1/50 of the frames lie within
-        one tau_int of the start of their trajectory (for one trajectory,
-        shorter than 50 tau_int), the trajectory ends cost more than 5% of
+        tau_int - 1/2 frames of the start of their trajectory (for one
+        trajectory, shorter than 50 (tau_int - 1/2)), the trajectory ends
+        cost more than 5% of
         tau_int at the lags summed (short trajectories next to long ones, or
         a slow tail), the autocorrelation never decayed to noise, or a block
         average used blocks shorter than 10 tau_int. The estimate
@@ -711,118 +744,317 @@ def _percent(fraction: float) -> str:
     return f"{fraction:.1%}"
 
 
-def _normal_scores(x: np.ndarray, segments: list[slice]) -> np.ndarray:
-    """Normal scores of each column's ranks, ranked within each trajectory.
+def _normal_scores(x: np.ndarray) -> np.ndarray:
+    """Normal scores of each column's ranks over all frames; ties share their mean rank.
 
-    Ranking within each trajectory removes differences of level and spread
-    between trajectories, which are not autocorrelation; ties share their mean
-    rank.
+    Ranking over all frames, not within each trajectory, keeps differences of
+    level between trajectories, which a random split leaks, and adds no bias
+    to the lag sums of short trajectories.
     """
-    out = np.empty_like(x)
-    for s in segments:
-        m = s.stop - s.start
-        out[s] = norm.ppf((rankdata(x[s], axis=0) - 0.5) / m)
-    return out
+    return norm.ppf((rankdata(x, axis=0) - 0.5) / len(x))
+
+
+def _robust_q(c: np.ndarray, traj: np.ndarray, h: int) -> np.ndarray:
+    """Heteroscedasticity-robust Ljung-Box statistic of each column of c.
+
+    For each lag k = 1..h, S_k = sum c_t c_{t+k} over the pairs inside one
+    trajectory and V_k = sum (c_t c_{t+k})^2; Q = sum_k S_k^2 / V_k. When
+    frames are uncorrelated, Q is chi-squared with h degrees of freedom even
+    if their variance changes from frame to frame or from trajectory to
+    trajectory (Dalla, Giraitis and Phillips 2022), where the classical
+    statistic, which divides by the overall variance, rejects far too often.
+    """
+    n, p = c.shape
+    q = np.zeros(p)
+    step = max(1, int(4e6 // max(n, 1)))  # columns per chunk, to bound memory
+    for k in range(1, h + 1):
+        same = traj[:-k] == traj[k:]
+        for a in range(0, p, step):
+            prod = c[:-k, a : a + step] * c[k:, a : a + step]
+            prod[~same] = 0.0
+            s = prod.sum(axis=0)
+            v = np.einsum("ij,ij->j", prod, prod)
+            q[a : a + step] += np.divide(s * s, v, out=np.zeros_like(s), where=v > 0)
+    return q
+
+
+def _permutation_pvalue(
+    c: np.ndarray,
+    traj: np.ndarray,
+    sets: list[np.ndarray],
+    h: int,
+    q_obs: float,
+    threshold: float,
+    rng: np.random.Generator,
+) -> float | None:
+    """p-value of _robust_q for one column, from permutations within each set.
+
+    Simulation stops once EXCEEDANCES permuted statistics reach the observed
+    one (Besag and Clifford 1991). Returns None when the work needed to
+    resolve ``threshold`` would exceed SIMULATION_WORK.
+    """
+    n = c.size
+    n_max = int(min(np.ceil(EXCEEDANCES / threshold), SIMULATION_WORK // (3 * n * h)))
+    if n_max * threshold < 1:
+        return None
+    cap = max(1, int(2e6 // n))
+    exceed = done = 0
+    while done < n_max:
+        # Batches double, so a clearly null feature stops after a few draws.
+        b = min(max(50, done), cap, n_max - done)
+        sample = np.empty((n, b))
+        for idx in sets:
+            sample[idx] = rng.permuted(np.repeat(c[idx][:, None], b, axis=1), axis=0)
+        exceed += int(np.count_nonzero(_robust_q(sample, traj, h) >= q_obs))
+        done += b
+        if exceed >= EXCEEDANCES:
+            return exceed / done
+    return (1 + exceed) / (1 + done)
+
+
+def _label_pairs(traj: np.ndarray, groups: np.ndarray, h: int, labels: np.ndarray) -> np.ndarray:
+    """Pairs of frames k = 1..h apart in one trajectory, by the sets of the earlier and later frame.
+
+    Shape (h, n_labels, n_labels).
+    """
+    size = labels.size
+    lab = np.searchsorted(labels, groups)
+    counts = np.zeros((h, size, size))
+    for k in range(1, h + 1):
+        same = traj[:-k] == traj[k:]
+        code = lab[:-k][same] * size + lab[k:][same]
+        counts[k - 1] = np.bincount(code, minlength=size * size).reshape(size, size)
+    return counts
+
+
+def _expected_lag_pairs(
+    label_pairs: np.ndarray, set_frames: list[np.ndarray], set_events: list[int]
+) -> np.ndarray:
+    """Expected pairs of events k = 1..h apart, placing each set's events at random in it."""
+    n = np.array([f.size for f in set_frames], dtype=float)
+    k = np.array(set_events, dtype=float)
+    q = np.outer(k / n, k / n)
+    within = n > 1
+    q[np.diag_indices_from(q)] = np.where(
+        within, k * (k - 1) / np.where(within, n * (n - 1), 1.0), 0.0
+    )
+    return np.sum(label_pairs * q[None], axis=(1, 2))
+
+
+def _lag_pairs(positions: np.ndarray, traj: np.ndarray, h: int) -> np.ndarray:
+    """Per row of sorted positions, the pairs k = 1..h frames apart in one trajectory."""
+    n_rows, n_pos = positions.shape
+    tr = traj[positions]
+    counts = np.zeros(n_rows * (h + 1), dtype=np.int64)
+    rows = np.arange(n_rows)[:, None]
+    for d in range(1, min(n_pos - 1, h) + 1):
+        delta = positions[:, d:] - positions[:, :-d]
+        close = (delta <= h) & (tr[:, d:] == tr[:, :-d])
+        if close.any():
+            code = np.broadcast_to(rows, delta.shape)[close] * (h + 1) + delta[close]
+            counts += np.bincount(code, minlength=counts.size)
+    return counts.reshape(n_rows, h + 1)[:, 1:]
+
+
+def _deviance(counts: np.ndarray, expected: np.ndarray) -> np.ndarray:
+    """Poisson deviance of counts (rows) from their expected values, over lags with any."""
+    keep = expected > 0
+    c, e = counts[:, keep].astype(float), expected[keep]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        terms = np.where(c > 0, c * np.log(c / e), 0.0) - (c - e)
+    return 2.0 * terms.sum(axis=1)
+
+
+def _place_at_random(
+    n_sims: int, set_frames: list[np.ndarray], set_events: list[int], rng: np.random.Generator
+) -> np.ndarray:
+    """Each set's events placed at random among its frames; sorted positions, one row a draw."""
+    cols = []
+    for frames, k in zip(set_frames, set_events, strict=True):
+        m = frames.size
+        if k == 0:
+            continue
+        if k == m:
+            idx = np.broadcast_to(np.arange(m), (n_sims, m))
+        elif 10 * k <= m:
+            # Draw with replacement and redraw repeats; the rule does not depend
+            # on how the frames are labelled, so every k-subset is equally likely.
+            idx = np.sort(rng.integers(0, m, size=(n_sims, k)), axis=1)
+            dup = idx[:, 1:] == idx[:, :-1]
+            while dup.any():
+                row, col = np.nonzero(dup)
+                idx[row, col + 1] = rng.integers(0, m, size=row.size)
+                idx.sort(axis=1)
+                dup = idx[:, 1:] == idx[:, :-1]
+        else:
+            idx = np.argpartition(rng.random((n_sims, m)), k - 1, axis=1)[:, :k]
+        cols.append(frames[idx])
+    positions = np.concatenate(cols, axis=1)
+    positions.sort(axis=1)
+    return positions
 
 
 def _coincidence_pvalue(
-    events: np.ndarray, segments: list[slice], h: int, threshold: float
+    events: np.ndarray,
+    traj: np.ndarray,
+    set_frames: list[np.ndarray],
+    set_events: list[int],
+    h: int,
+    threshold: float,
+    rng: np.random.Generator,
+    expected: np.ndarray,
 ) -> float:
-    """Test whether events sit within h frames of each other too often.
+    """Test whether a feature's events fall k = 1..h frames apart unusually often or rarely.
 
-    Counts the pairs of events 1..h frames apart inside each trajectory, C,
-    and compares it with placing each trajectory's events at random. A
-    Poisson tail with the exact mean,
-    lambda = sum_i sum_k (m_i - k) K_i (K_i - 1) / (m_i (m_i - 1)),
-    decides clear cases. Near the threshold, where pairs that share an event
-    make C more variable than a Poisson count and the tail too small, the
-    p-value comes from simulating random placements instead.
+    C_k counts the pairs of events k frames apart inside one trajectory, and
+    the statistic is their Poisson deviance from the expected counts E_k.
+    The null places each set's events at random among that set's frames,
+    across all trajectories, so events that cluster in time, events that
+    avoid each other, and events that are more frequent in some trajectories
+    than in others all raise it. The p-value is simulated, stopping once
+    EXCEEDANCES draws reach the observed deviance. A Poisson tail for the
+    total sum C_k settles clear cases of clustering first, and is the answer
+    when SIMULATION_WORK cannot resolve the threshold.
     """
-    count = 0
-    expected = 0.0
-    placed = []
-    for s in segments:
-        e = events[s]
-        m = len(e)
-        k_events = int(e.sum())
-        if m < 2 or k_events < 2:
-            continue
-        placed.append((m, k_events))
-        for k in range(1, min(h, m - 1) + 1):
-            count += int(np.count_nonzero(e[:-k] & e[k:]))
-            expected += (m - k) * k_events * (k_events - 1) / (m * (m - 1))
-    if expected <= 0:
+    total_expected = float(expected.sum())
+    if total_expected <= 0:
         return 1.0
-    p_poisson = float(poisson.sf(count - 1, expected))
-    if p_poisson > 10 * threshold or p_poisson < threshold / 100:
+    observed = _lag_pairs(np.flatnonzero(events)[None, :], traj, h)
+    p_poisson = float(poisson.sf(observed.sum() - 1, total_expected))
+    if p_poisson < threshold / 100:
         return p_poisson
-    n_sim = int(min(max(np.ceil(20 / threshold), 999), 20_000))
-    rng = np.random.default_rng(0)
-    simulated = np.zeros(n_sim, dtype=int)
-    for m, k_events in placed:
-        for b in range(n_sim):
-            positions = np.sort(rng.choice(m, k_events, replace=False))
-            reach = np.searchsorted(positions, positions + h, side="right")
-            simulated[b] += int(np.sum(reach - np.arange(1, k_events + 1)))
-    return float((1 + np.count_nonzero(simulated >= count)) / (n_sim + 1))
+    deviance = float(_deviance(observed, expected)[0]) - 1e-9
+    total = sum(set_events)
+    dense = max(
+        (f.size for f, k in zip(set_frames, set_events, strict=True) if 10 * k > f.size),
+        default=0,
+    )
+    per_draw = total * (h + 2 + np.log2(total + 1)) + 3 * dense
+    n_max = int(min(np.ceil(EXCEEDANCES / threshold), SIMULATION_WORK // per_draw))
+    cap = max(1, int(4e6 // max(total, dense, 1)))
+    exceed = done = 0
+    while done < n_max:
+        b = min(max(50, done), cap, n_max - done)
+        simulated = _lag_pairs(_place_at_random(b, set_frames, set_events, rng), traj, h)
+        exceed += int(np.count_nonzero(_deviance(simulated, expected) >= deviance))
+        done += b
+        if exceed >= EXCEEDANCES:
+            return exceed / done
+    if exceed == 0 and done * threshold < 1:
+        return p_poisson
+    return (1 + exceed) / (1 + done)
+
+
+def _event_value_pvalue(
+    x: np.ndarray,
+    events: np.ndarray,
+    traj: np.ndarray,
+    groups: np.ndarray,
+    h: int,
+    threshold: float,
+    rng: np.random.Generator,
+) -> tuple[float, float]:
+    """Test whether the values of successive events stay correlated.
+
+    The events' values, as normal scores of their ranks and centred on each
+    set's mean, are taken in order of occurrence, and _robust_q is computed
+    over 1..h events apart, inside one trajectory. This catches a slow
+    process that shows only when the feature leaves its common value.
+    Returns the p-value and how long the values stay correlated in frames:
+    1/2 + (tau_int of the sequence - 1/2) times the mean spacing of events.
+    """
+    pos = np.flatnonzero(events)
+    k = pos.size
+    hh = min(h, k - 1)
+    scores = norm.ppf((rankdata(x[pos]) - 0.5) / k)
+    own = groups[pos]
+    c = _centre(scores[:, None], own)
+    tr = traj[pos]
+    q = float(_robust_q(c, tr, hh)[0])
+    p = float(chi2.sf(q, df=hh))
+    if k <= PERMUTATION_FRAMES and threshold / 100 <= p < 10 * threshold:
+        sets = [np.flatnonzero(own == s) for s in np.unique(own)]
+        refined = _permutation_pvalue(c[:, 0], tr, sets, hh, q, threshold, rng)
+        if refined is not None:
+            p = refined
+    tau = float(_estimate_tau(scores[:, None], tr, own, check_blocks=False).tau[0])
+    steps = np.diff(pos)[tr[1:] == tr[:-1]]
+    memory = 0.5 + (tau - 0.5) * steps.mean() if steps.size and tau > 0.5 else np.nan
+    return p, memory
 
 
 @dataclass
 class _GateResult:
-    pvalue: np.ndarray  # per feature, for "no autocorrelation at lags 1..h"
-    discrete: np.ndarray  # True where the coincidence test was used
-    tau_scores: np.ndarray  # tau_int of the normal scores
-    tau_abs: np.ndarray  # tau_int of the absolute normal scores
+    pvalue: np.ndarray  # per feature, for "not autocorrelated at lags 1..h"
+    by_events: np.ndarray  # True where the feature was tested through its events
+    value_memory: np.ndarray  # frames the values of its events stay correlated, or NaN
 
 
 def _autocorrelation_test(
-    x: np.ndarray, traj_ids: np.ndarray, groups: np.ndarray, threshold: float
+    xs: np.ndarray, zs: np.ndarray, traj: np.ndarray, groups: np.ndarray, threshold: float
 ) -> _GateResult:
-    """Test each feature for any autocorrelation at lags 1..10.
+    """Test each feature for any autocorrelation at lags 1..LJUNG_BOX_LAGS.
 
-    Continuous features: Ljung-Box on normal scores z (ranked within each
-    trajectory) and on |z|, each centred on its set's mean. |z| catches
-    persistence that z misses: a slowly switching spread, or anticorrelated
-    and oscillating motion, whose magnitude stays correlated. With several
-    trajectories each statistic is sum_k rho(k)^2 n^2 / pairs_k, where
-    pairs_k counts the pairs at lag k inside trajectories (for one trajectory,
-    the Ljung-Box Q); their sum follows chi-squared with 2h degrees of freedom
-    under independence.
+    Features are tested with _robust_q on their normal scores zs (ranks over
+    all frames), centred on each set's mean, against chi-squared with h
+    degrees of freedom. With at most PERMUTATION_FRAMES frames, a p-value
+    near the threshold is replaced by a permutation p-value, permuting frames
+    within each set, because the chi-squared tail is too liberal there.
 
-    Discrete features, whose most common value covers at least half the
-    frames and whose other values occur in at most MAX_EVENTS frames (contact
-    flags, counts), keep their ties after ranking, and a few events can then
-    decide the chi-squared statistic. For them the test counts how often
-    frames away from the most common value fall within h frames of each other
-    (see _coincidence_pvalue).
+    A feature whose most common value covers at least half the frames, and
+    whose other frames (events) are expected to fall within h frames of each
+    other fewer than EVENT_PAIRS_LIMIT times, has lag sums too far from
+    normal; it is tested through how far apart its events fall
+    (_coincidence_pvalue), and, when the events take many values, also
+    through the values of successive events (_event_value_pvalue), combined
+    with Bonferroni.
     """
-    segments = runs(traj_ids)
-    n_frames, n_features = x.shape
-    scores = _normal_scores(x, segments)
-    both = np.hstack([scores, np.abs(scores)])
-    est = _estimate_tau(both, traj_ids, groups, check_blocks=False)
-    h = min(LJUNG_BOX_LAGS, est.acov.shape[0] - 1)
-    pvalue = np.ones(n_features)
-    discrete = np.zeros(n_features, dtype=bool)
-    if h >= 1:
-        ok = ~est.zero
-        q = np.zeros(2 * n_features)
-        rho = est.acov[1 : h + 1][:, ok] / est.acov[0, ok]
-        q[ok] = np.sum(rho**2 * (n_frames**2 / est.pairs[1 : h + 1])[:, None], axis=0)
-        pvalue = chi2.sf(q[:n_features] + q[n_features:], df=2 * h)
-        for j in range(n_features):
-            values, counts = np.unique(x[:, j], return_counts=True)
-            others = n_frames - counts.max()
-            if counts.max() >= n_frames / 2 and 0 < others <= MAX_EVENTS:
-                discrete[j] = True
-                mode = values[np.argmax(counts)]
-                pvalue[j] = _coincidence_pvalue(x[:, j] != mode, segments, h, threshold)
-    return _GateResult(
-        pvalue=pvalue,
-        discrete=discrete,
-        tau_scores=est.tau[:n_features],
-        tau_abs=est.tau[n_features:],
-    )
+    n, p = xs.shape
+    longest = max(s.stop - s.start for s in runs(traj))
+    h = min(LJUNG_BOX_LAGS, longest - 1)
+    pvalue = np.ones(p)
+    by_events = np.zeros(p, dtype=bool)
+    value_memory = np.full(p, np.nan)
+    if h < 1:
+        return _GateResult(pvalue=pvalue, by_events=by_events, value_memory=value_memory)
+    centred = _centre(zs, groups)
+    q = _robust_q(centred, traj, h)
+    pvalue = chi2.sf(q, df=h)
+    rng = np.random.default_rng(0)
+    labels = np.unique(groups)
+    set_frames = [np.flatnonzero(groups == s) for s in labels]
+    label_pairs = None
+    for j in range(p):
+        values, counts = np.unique(xs[:, j], return_counts=True)
+        top = int(np.argmax(counts))
+        if values.size > 1 and counts[top] >= n / 2:
+            events = xs[:, j] != values[top]
+            set_events = [int(events[f].sum()) for f in set_frames]
+            if label_pairs is None:
+                label_pairs = _label_pairs(traj, groups, h, labels)
+            expected = _expected_lag_pairs(label_pairs, set_frames, set_events)
+            if expected.sum() < EVENT_PAIRS_LIMIT:
+                by_events[j] = True
+                event_values, event_counts = np.unique(xs[events, j], return_counts=True)
+                varied = event_values.size >= 3 and event_counts.max() < events.sum() / 2
+                level = threshold / 2 if varied else threshold
+                p_pos = _coincidence_pvalue(
+                    events, traj, set_frames, set_events, h, level, rng, expected
+                )
+                if varied:
+                    p_val, value_memory[j] = _event_value_pvalue(
+                        xs[:, j], events, traj, groups, h, level, rng
+                    )
+                    p_pos = min(1.0, 2.0 * min(p_pos, p_val))
+                pvalue[j] = p_pos
+                continue
+        if n <= PERMUTATION_FRAMES and threshold / 100 <= pvalue[j] < 10 * threshold:
+            refined = _permutation_pvalue(
+                centred[:, j], traj, set_frames, h, q[j], threshold, rng
+            )
+            if refined is not None:
+                pvalue[j] = refined
+    return _GateResult(pvalue=pvalue, by_events=by_events, value_memory=value_memory)
 
 
 def _set_pairs(idx: np.ndarray, segments: list[slice], n_frames: int) -> np.ndarray:
@@ -865,47 +1097,83 @@ def _effective_sizes(n: int, pairs: np.ndarray, est: _TauEstimate) -> np.ndarray
     return np.where(np.isnan(sizes), np.nan, np.clip(sizes, 1.0, float(n)))
 
 
-def _label_unused(groups: np.ndarray, segments: list[slice], own_long_runs: bool) -> np.ndarray:
-    """Choose the centring group of each run of frames in neither set.
+def _label_unused(groups: np.ndarray, segments: list[slice]) -> tuple[np.ndarray, np.ndarray]:
+    """Centre each run of frames in neither set with the set it follows; mark the long runs.
 
-    A short run between frames of the sets (at most max(ABSORB_MIN,
-    ABSORB_SPACINGS x the median spacing of the trajectory's used frames)
-    long: frames skipped by a strided or sparse set, or a short gap) takes the
-    label of the set it follows, so it is centred with the region it lies in.
-    A longer run, such as a long gap, does too unless ``own_long_runs``, when
-    it gets a group of its own, so that a level change inside it is not mixed
-    into either set. Runs before the first or after the last used frame of a
-    trajectory are trimmed off by the caller.
+    Returns ``(labels, long_run)``. A run is long when it is longer than
+    max(ABSORB_MIN, ABSORB_SPACINGS x the median spacing) of the frames
+    around it: of that set's frames when the same set lies on both sides, of
+    all used frames otherwise. So frames skipped by a strided or sparse set
+    are short runs, however dense the other set is, while a gap between the
+    train and test regions is long. Runs before the first or after the last
+    used frame of a trajectory are trimmed off by the caller.
     """
     out = groups.copy()
-    next_label = UNUSED + 1
+    long_run = np.zeros(groups.size, dtype=bool)
     for s in segments:
         labels = groups[s]
         used = np.flatnonzero(labels != UNUSED)
-        if used.size == 0:
+        if used.size < 2:
             continue
-        spacing = float(np.median(np.diff(used))) if used.size > 1 else 1.0
-        limit = max(ABSORB_MIN, ABSORB_SPACINGS * spacing)
-        for a, b in zip(used[:-1], used[1:], strict=True):
-            if b - a <= 1:
-                continue
-            if b - a - 1 <= limit or not own_long_runs:
-                out[s.start + a + 1 : s.start + b] = labels[a]
-            else:
-                out[s.start + a + 1 : s.start + b] = next_label
-                next_label += 1
-    return out
+        last_used = np.maximum.accumulate(np.where(labels != UNUSED, np.arange(labels.size), 0))
+        out[s] = labels[last_used]
+        gaps = np.flatnonzero(np.diff(used) > 1)
+        if gaps.size == 0:
+            continue
+        a, b = used[gaps], used[gaps + 1]
+        limit = np.full(gaps.size, max(ABSORB_MIN, ABSORB_SPACINGS * np.median(np.diff(used))))
+        same = labels[a] == labels[b]
+        for lab in np.unique(labels[used]):
+            mine = used[labels[used] == lab]
+            if mine.size > 1:
+                spacing = float(np.median(np.diff(mine)))
+                limit[same & (labels[a] == lab)] = max(ABSORB_MIN, ABSORB_SPACINGS * spacing)
+        long = (b - a - 1) > limit
+        if long.any():
+            edges = np.zeros(labels.size + 1, dtype=int)
+            np.add.at(edges, a[long] + 1, 1)
+            np.add.at(edges, b[long], -1)
+            long_run[s] = np.cumsum(edges)[:-1] > 0
+    return out, long_run
+
+
+def _columns(est: _TauEstimate, cols: np.ndarray) -> _TauEstimate:
+    """The estimate restricted to some feature columns."""
+    return _TauEstimate(
+        tau=est.tau[cols],
+        acov=est.acov[:, cols],
+        pairs=est.pairs,
+        last_lag=est.last_lag[cols],
+        truncated=est.truncated[cols],
+        uncapped=est.uncapped[cols],
+        from_blocks=est.from_blocks[cols],
+        tau_sum=est.tau_sum[cols],
+        block_size=est.block_size,
+        lengths=est.lengths,
+        zero=est.zero[cols].copy(),
+        method=est.method,
+    )
 
 
 def _merge_estimates(a: _TauEstimate, b: _TauEstimate, use_b: np.ndarray) -> _TauEstimate:
-    """Per feature, take estimate b where use_b is True and a elsewhere."""
+    """Per feature, take estimate b where use_b is True and a elsewhere.
+
+    The lag tables are padded with zeros to the longer of the two; ``pairs``,
+    ``lengths`` and ``block_size`` stay those of a, so use b only where its
+    value is a truncated sum (not a block average).
+    """
+    rows = max(a.acov.shape[0], b.acov.shape[0])
+
+    def pad(acov):
+        extra = rows - acov.shape[0]
+        return np.vstack([acov, np.zeros((extra, acov.shape[1]))]) if extra else acov
 
     def pick(u, v):
         return np.where(use_b[None, :] if np.ndim(u) == 2 else use_b, v, u)
 
     return _TauEstimate(
         tau=pick(a.tau, b.tau),
-        acov=pick(a.acov, b.acov),
+        acov=pick(pad(a.acov), pad(b.acov)),
         pairs=a.pairs,
         last_lag=pick(a.last_lag, b.last_lag),
         truncated=pick(a.truncated, b.truncated),
@@ -917,6 +1185,35 @@ def _merge_estimates(a: _TauEstimate, b: _TauEstimate, use_b: np.ndarray) -> _Ta
         zero=pick(a.zero, b.zero),
         method=a.method,
     )
+
+
+def _envelope(est: _TauEstimate, j: int, n: int) -> tuple[float, bool]:
+    """1/2 + sum_k |rho(k)| over the lags where it stands above noise, and
+    whether rho turns clearly negative there.
+
+    The sum takes rho in pairs, |rho(2m)| + |rho(2m+1)| (so that a period-4
+    oscillation, which is zero at every other lag, is not cut short), and
+    stops at the first pair below 4 standard errors. It measures how long
+    neighbouring frames stay related when the autocorrelation changes sign,
+    as for anticorrelated or oscillating motion, whose tau_int can be near
+    zero. Standard errors come from Bartlett's formula,
+    var(rho_k) ~ (1 + 2 sum_{i<k} rho_i^2) / n; "clearly negative" is below
+    -4 of them at some lag in the sum.
+    """
+    rho = est.acov[:, j] / est.acov[0, j]
+    m = rho.size // 2
+    if m < 2:
+        return 0.5, False
+    before = np.cumsum(np.r_[0.0, rho[1 : 2 * m - 1] ** 2])  # sum_{0<i<k} rho_i^2, k = 1..
+    se = np.sqrt((1.0 + 2.0 * before) / n)  # se[k - 1] is the error of rho_k
+    pairs = np.abs(rho[0 : 2 * m : 2]) + np.abs(rho[1 : 2 * m : 2])
+    pair_se = se[1 : 2 * m - 1 : 2]  # error of rho_{2m}, for m = 1..
+    low = np.flatnonzero(pairs[1:] < 4.0 * pair_se[: m - 1])
+    stop = int(low[0]) + 1 if low.size else m
+    last = 2 * stop - 1
+    lags = rho[1 : last + 1]
+    negative = bool(np.any(lags < -4.0 * se[:last]))
+    return float(pairs[:stop].sum() - 0.5), negative
 
 
 def _indicator_sizes(
@@ -970,13 +1267,23 @@ class SplitReport:
     ks_statistic : (n_features,) array
         KS distance between the train and test distributions.
     ks_pvalue : (n_features,) array
-        KS p-value computed from effective, not raw, sample sizes.
+        KS p-value computed from effective, not raw, sample sizes. Where the
+        feature's own size gives p < alpha / n_features, each set's size is
+        the smallest of the feature's and its indicators' (see
+        ``validate_split``); elsewhere the feature's own size is used, so a
+        passing p-value is a lower bound on the indicator-sized one.
     alpha : float
         Significance level, shared across features (Bonferroni).
     autocorrelation_pvalue : (n_features,) array
-        p-value of the test for "this feature is not autocorrelated" (Ljung-Box
-        on normal scores, or a coincidence test for discrete features); only
-        features below ``alpha / n_features`` can set the leakage window.
+        p-value of the test for "this feature is not autocorrelated at lags
+        1..10" (see ``validate_split``); only features below
+        ``alpha / n_features`` can set the leakage window.
+    memory : (n_features,) array
+        How many frames each feature's neighbours stay related, the quantity
+        the window is built from: tau_int, unless the feature's ranks stay
+        correlated much longer, or its autocorrelation changes sign (see
+        ``validate_split``). To build a split that passes, use
+        ``gap >= gap_factor * (max memory - 1/2)``, or ``gap = report.window``.
     """
 
     passed: bool
@@ -990,6 +1297,7 @@ class SplitReport:
     ks_pvalue: np.ndarray
     alpha: float
     autocorrelation_pvalue: np.ndarray | None = None
+    memory: np.ndarray | None = None
 
     def __str__(self) -> str:
         names = [str(name) for name in self.feature_names]
@@ -1012,6 +1320,14 @@ class SplitReport:
         return "\n".join(lines)
 
 
+_MEMORY_WORDS = {
+    1: "its autocorrelation changes sign, and neighbouring frames stay related for",
+    2: "its ranks stay correlated for",
+    3: "the autocorrelation of its ranks changes sign, and neighbouring frames stay related for",
+    4: "the values it takes away from its most common value stay correlated for",
+}
+
+
 def validate_split(
     x: np.ndarray,
     train_idx: np.ndarray,
@@ -1029,36 +1345,45 @@ def validate_split(
     (Geyer's estimator with its checks), on each trajectory's span from its
     first to its last train or test frame, with every frame centred on the
     mean of its own set. Frames before or after that span (an equilibration
-    period left out, say) are not used. Shorter runs of frames in neither set
-    (frames skipped by a strided or sparse set, or a short gap) are centred
-    with the set they follow. A long gap is centred that way too, unless
-    giving it its own mean lowers tau_int by more than a factor of 1.5, which
-    is the mark of a level change inside the gap. A mean shift between train
-    and test therefore shows up in the shift check rather than as a long
-    correlation time, and the lag structure is measured at every lag, however
-    the sets interleave. On short data this centring biases tau_int a little
-    low (about 7% for one trajectory of 50-75 tau_int), so use a
+    period left out, say) are not used. A run of frames in neither set is
+    centred with the set it follows. A long run (a gap between the train
+    and test regions, longer than 50 frames and than 5 times the spacing of
+    the frames around it) is also cut out, and that estimate is used for a
+    feature when it is reliable and lower by more than a factor of 1.5: the
+    mark of a level change or transient inside the gap, which the estimate
+    over all frames would take for slow correlation. A mean shift between
+    train and test therefore shows up in the shift check rather than as a
+    long correlation time, and the lag structure is measured at every lag,
+    however the sets interleave. On short data this centring biases tau_int
+    a little low (about 7% for one trajectory of 50-75 tau_int), so use a
     ``gap_factor`` of 4 or more for short single trajectories.
 
     Two checks are made:
 
     Leakage
         A feature can set the leakage window only if it is autocorrelated at
-        lags 1..10, at level ``alpha / n_features``. Continuous features are
-        tested with Ljung-Box statistics on their normal scores (ranks within
-        each trajectory, mapped to a normal distribution) and on the size of
-        those scores. Discrete features, whose most common value covers at
-        least half the frames, are tested by how often their other values
-        fall within 10 frames of each other, against random placement. A
-        feature's memory is the longest of tau_int of x, of its normal scores
-        and of their size; the size stays correlated for anticorrelated or
-        oscillating motion and for a slowly switching spread. The
-        autocorrelated feature with the longest memory sets
-        ``window = round(gap_factor * (memory - 1/2))``; ``memory - 1/2`` is
-        0 for uncorrelated data. No test frame may have a train frame within
-        ``window`` frames in the same trajectory. Independent frames still
-        fail by chance in up to about ``alpha`` of random splits, when a
-        feature passes the test by chance.
+        lags 1..10, at level ``alpha / n_features``. The test is a
+        Ljung-Box statistic that stays valid when the variance changes
+        between frames or trajectories (Dalla, Giraitis and Phillips 2022),
+        on the feature's normal scores: its ranks over all frames, mapped to
+        a normal distribution, so heavy tails cannot decide it. On data of
+        up to 1000 frames, p-values near the threshold come from
+        permutations instead. A feature whose most common value covers at
+        least half the frames and whose other frames (events) are too few
+        for Ljung-Box is tested by how often its events fall within 10
+        frames of each other, against placing each set's events at random
+        among its frames, and, if the events take many values, by whether
+        successive events have similar values. A feature's memory is its
+        tau_int, unless the tau_int of its ranks is more than 1.25 times
+        longer (heavy-tailed noise can hide correlation from tau_int), or
+        its autocorrelation turns clearly negative and 1/2 + sum |rho(k)| is
+        more than 1.25 times longer (anticorrelated or oscillating motion,
+        whose tau_int can be near zero). The autocorrelated feature with the
+        longest memory sets ``window = round(gap_factor * (memory - 1/2))``;
+        ``memory - 1/2`` is 0 for uncorrelated data. No test frame may have
+        a train frame within ``window`` frames in the same trajectory.
+        Independent frames still fail by chance in up to about ``alpha`` of
+        random splits, when a feature passes the test by chance.
 
     Distribution shift
         The train and test distributions of every feature are compared with
@@ -1096,11 +1421,15 @@ def validate_split(
     -----
     DiagnosticWarning
         As for ``integrated_autocorrelation_time``; also when a feature never
-        varies over the train and test frames (it is ignored), and when an
-        autocorrelated feature is clearly anticorrelated yet sets no window.
+        varies over the train and test frames (it is ignored).
     """
     x = _as_2d(x)
     n_frames, n_features = x.shape
+    if n_features == 0:
+        raise ValueError(
+            f"x has no feature columns (shape {x.shape}); validate_split needs at least one "
+            "feature to judge the split"
+        )
     train_idx = as_index_array(train_idx, n_frames, "train_idx")
     test_idx = as_index_array(test_idx, n_frames, "test_idx")
     if train_idx.size == 0 or test_idx.size == 0:
@@ -1134,22 +1463,36 @@ def validate_split(
     xs, ts = x[span], traj_ids[span]
     span_segments = runs(ts)
     train_s, test_s = position[train_idx], position[test_idx]
-    # Long gaps are centred with the set before them, which keeps the low bias
-    # of per-set centring small. But a level change inside a long gap would
-    # then look like slow correlation, so the gaps are also given their own
-    # means, and that estimate is used for any feature whose tau_int it lowers
-    # by more than GAP_RATIO.
-    gs_absorbed = _label_unused(groups[span], span_segments, own_long_runs=False)
-    gs = _label_unused(groups[span], span_segments, own_long_runs=True)
-    est = _estimate_tau(xs, ts, gs_absorbed)
-    if not np.array_equal(gs, gs_absorbed):
-        est_own = _estimate_tau(xs, ts, gs)
-        step_in_gap = (
-            np.isfinite(est.tau)
-            & np.isfinite(est_own.tau)
-            & (est.tau > GAP_RATIO * np.maximum(est_own.tau, 0.5))
-        )
-        est = _merge_estimates(est, est_own, step_in_gap)
+    gs, long_run = _label_unused(groups[span], span_segments)
+
+    # Features and their normal scores are estimated together, over all span
+    # frames (long gaps centred with the set before them) and, if there are
+    # long gaps, with those gaps cut out.
+    zs = _normal_scores(xs)
+    both = np.hstack([xs, zs])
+    xcols, zcols = np.arange(n_features), np.arange(n_features, 2 * n_features)
+    est_all = _estimate_tau(both, ts, gs)
+    est, est_z = _columns(est_all, xcols), _columns(est_all, zcols)
+    use_cut = np.zeros(n_features, dtype=bool)
+    if long_run.any():
+        keep = ~long_run
+        kept = np.flatnonzero(keep)
+        piece = np.cumsum(np.r_[True, (np.diff(kept) > 1) | (ts[kept[1:]] != ts[kept[:-1]])])
+        cut = (xs[keep], piece, gs[keep], np.cumsum(keep) - 1)
+        est_cut_all = _estimate_tau(both[keep], piece, gs[keep])
+        est_cut, est_cut_z = _columns(est_cut_all, xcols), _columns(est_cut_all, zcols)
+        unreliable = _unreliable_reasons(est_cut)
+        for j in range(n_features):
+            use_cut[j] = (
+                j not in unreliable
+                and not est_cut.zero[j]
+                and not est_cut.from_blocks[j]
+                and np.isfinite(est.tau[j])
+                and est.tau[j] > GAP_RATIO * max(est_cut.tau[j], 0.5)
+            )
+        if use_cut.any():
+            est = _merge_estimates(est, est_cut, use_cut)
+            est_z = _merge_estimates(est_z, est_cut_z, use_cut)
 
     used = np.concatenate([train_idx, test_idx])
     varying = np.ptp(x[used], axis=0) > 0
@@ -1170,25 +1513,41 @@ def validate_split(
     tau[~varying] = np.nan
     active = varying & ~est.zero
     est.zero = ~active
-    _warn_unreliable(est, feature_names, stacklevel=2)
+    reasons = {j: r for j, r in _unreliable_reasons(est).items() if not use_cut[j]}
+    _warn_unreliable(est, feature_names, stacklevel=2, reasons=reasons)
 
     threshold = alpha / n_features
-    gate = _autocorrelation_test(xs, ts, gs, threshold)
-    ac_pvalue = gate.pvalue
-    autocorrelated = active & (ac_pvalue < threshold)
-    # How far each feature's memory reaches: the longest of tau_int of x, of
-    # its normal scores, and of their magnitude. The magnitude stays
-    # correlated for anticorrelated or oscillating motion, and for a slowly
-    # switching spread, where tau_int of x can be near or below 1/2.
-    measures = np.vstack([tau, gate.tau_scores, gate.tau_abs])
-    measures = np.where(np.isfinite(measures), measures, -np.inf)
-    source = np.argmax(measures, axis=0)
-    memory = measures[source, np.arange(n_features)]
+    gate = _autocorrelation_test(xs, zs, ts, gs, threshold)
+    ac_pvalue = np.where(varying, gate.pvalue, np.nan)
+    autocorrelated = active & (gate.pvalue < threshold)
+
+    # How long each feature's neighbours stay related: tau_int, unless its
+    # ranks stay correlated much longer (heavy-tailed noise hides correlation
+    # from tau_int), or its autocorrelation changes sign (anticorrelated or
+    # oscillating motion, whose tau_int can be near zero).
+    memory = tau.copy()
+    source = np.zeros(n_features, dtype=int)
+    for j in np.flatnonzero(active):
+        options = []
+        envelope, negative = _envelope(est, j, len(xs))
+        if negative:
+            options.append((envelope, 1))
+        if not est_z.zero[j]:
+            options.append((float(est_z.tau[j]), 2))
+            envelope, negative = _envelope(est_z, j, len(xs))
+            if negative:
+                options.append((envelope, 3))
+        if np.isfinite(gate.value_memory[j]):
+            options.append((float(gate.value_memory[j]), 4))
+        if options:
+            longest, which = max(options)
+            if longest > MEMORY_RATIO * max(tau[j], 0.5):
+                memory[j], source[j] = longest, which
 
     failures = []
     limiting = None
 
-    # Leakage: are test frames separated from train frames by the correlation time?
+    # Leakage: are test frames separated from train frames by the memory?
     window = 0
     slowest = None
     if autocorrelated.any():
@@ -1196,29 +1555,13 @@ def validate_split(
         slowest = int(np.argmax(candidates))
         if np.isfinite(candidates[slowest]):
             window = max(int(round(gap_factor * (candidates[slowest] - 0.5))), 0)
-    anticorrelated = autocorrelated & (tau < 0.25) & (np.round(gap_factor * (memory - 0.5)) < 1)
-    if anticorrelated.any():
-        warnings.warn(
-            f"feature(s) {list_some(feature_names[j] for j in np.flatnonzero(anticorrelated))} "
-            "are anticorrelated (tau_int < 0.25) and set no leakage window, although "
-            "neighbouring frames still predict each other",
-            DiagnosticWarning,
-            stacklevel=2,
-        )
     distance = _nearest_train_distance(n_frames, train_idx, test_idx, segments)
     adjacent = float(np.mean(distance <= window)) if window > 0 else 0.0
     if adjacent > 0:
         limiting = feature_names[slowest]
-        if source[slowest] == 0:
-            measure = f"tau_int = {tau[slowest]:.1f} frames"
-        else:
-            what = "its rank scores stay" if source[slowest] == 1 else (
-                "the size of its rank scores stays"
-            )
-            measure = (
-                f"tau_int = {tau[slowest]:.1f} frames, but {what} correlated for "
-                f"{memory[slowest]:.1f}"
-            )
+        measure = f"tau_int = {tau[slowest]:.1f} frames"
+        if source[slowest]:
+            measure += f", but {_MEMORY_WORDS[source[slowest]]} {memory[slowest]:.1f}"
         failures.append(
             f"{_percent(adjacent)} of test frames have a train frame within {window} "
             f"frame(s), which is {gap_factor:g} correlation times of "
@@ -1248,10 +1591,18 @@ def validate_split(
         statistic[j] = ks_2samp(x[train_idx, j], x[test_idx, j]).statistic
         pvalue[j] = ks_pvalue(j, n_train[j], n_test[j])
     recheck = np.flatnonzero(active & ~(pvalue >= threshold))
-    if recheck.size:
-        used_s = np.concatenate([train_s, test_s])
-        ind_train, ind_test = _indicator_sizes(xs[:, recheck], ts, gs, used_s, set_pairs)
-        for i, j in enumerate(recheck):
+    used_s = np.concatenate([train_s, test_s])
+    for cut_version in (False, True):
+        cols = recheck[use_cut[recheck] == cut_version]
+        if not cols.size:
+            continue
+        if cut_version:
+            x_v, t_v, g_v, where = cut
+            used_v = where[used_s]
+        else:
+            x_v, t_v, g_v, used_v = xs, ts, gs, used_s
+        ind_train, ind_test = _indicator_sizes(x_v[:, cols], t_v, g_v, used_v, set_pairs)
+        for i, j in enumerate(cols):
             n_train[j] = min(n_train[j], ind_train[i])
             n_test[j] = min(n_test[j], ind_test[i])
             pvalue[j] = ks_pvalue(j, n_train[j], n_test[j])
@@ -1279,4 +1630,5 @@ def validate_split(
         ks_pvalue=pvalue,
         alpha=alpha,
         autocorrelation_pvalue=ac_pvalue,
+        memory=memory,
     )

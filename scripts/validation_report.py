@@ -185,27 +185,107 @@ def independent_frames():
     print("### Random splits of independent frames: share failed over 200 repeats\n")
     print("| features | frames | failed | of which on leakage |")
     print("| --- | --- | --- | --- |")
+
+    def spread(g, n):  # 10 trajectories, standard deviation 0.5 or 2
+        sd = np.repeat(np.tile([0.5, 2.0], 5), n // 10)[:, None]
+        return g.normal(size=(n, 50)) * sd
+
     kinds = (
-        ("1 Gaussian", 1000, lambda g, n: g.normal(size=(n, 1))),
-        ("10 Gaussian", 1000, lambda g, n: g.normal(size=(n, 10))),
-        ("50 Gaussian", 1000, lambda g, n: g.normal(size=(n, 50))),
-        ("50 Gaussian", 2000, lambda g, n: g.normal(size=(n, 50))),
-        ("50 Gaussian", 5000, lambda g, n: g.normal(size=(n, 50))),
-        ("50 Gaussian", 150, lambda g, n: g.normal(size=(n, 50))),
-        ("50 lognormal (sigma 2)", 1000, lambda g, n: g.lognormal(0, 2, (n, 50))),
-        ("10 binary, 0.5% ones", 1000, lambda g, n: (g.random((n, 10)) < 0.005) * 1.0),
-        ("50 binary, 1% ones", 1000, lambda g, n: (g.random((n, 50)) < 0.01) * 1.0),
-        ("50 binary, 5.5% ones", 1000, lambda g, n: (g.random((n, 50)) < 0.055) * 1.0),
-        ("20 Poisson counts (mean 0.5)", 1000, lambda g, n: g.poisson(0.5, (n, 20)) * 1.0),
+        ("1 Gaussian", 1000, 1, lambda g, n: g.normal(size=(n, 1))),
+        ("10 Gaussian", 1000, 1, lambda g, n: g.normal(size=(n, 10))),
+        ("50 Gaussian", 1000, 1, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 5000, 1, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 150, 1, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 100, 1, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian, 100 trajectories of 20", 2000, 100, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian, spread 0.5 or 2 by trajectory", 1000, 10, spread),
+        ("50 lognormal (sigma 2)", 1000, 1, lambda g, n: g.lognormal(0, 2, (n, 50))),
+        ("10 binary, 0.5% ones", 1000, 1, lambda g, n: (g.random((n, 10)) < 0.005) * 1.0),
+        ("50 binary, 5.5% ones", 1000, 1, lambda g, n: (g.random((n, 50)) < 0.055) * 1.0),
+        ("50 binary, 45% ones", 5000, 1, lambda g, n: (g.random((n, 50)) < 0.45) * 1.0),
+        ("20 Poisson counts (mean 0.5)", 1000, 1, lambda g, n: g.poisson(0.5, (n, 20)) * 1.0),
+        (
+            "20 zero 90% of the time, else normal",
+            4000,
+            1,
+            lambda g, n: np.where(g.random((n, 20)) < 0.9, 0.0, g.normal(2, 1, (n, 20))),
+        ),
     )
-    for label, n, make in kinds:
+    for label, n, n_traj, make in kinds:
+        traj_ids = np.repeat(np.arange(n_traj), n // n_traj)
         failed = leak = 0
         for s in range(200):
             x = make(np.random.default_rng(10_000 + s), n)
-            report = validate_split(x, *random_split(n, 0.2, seed=20_000 + s))
+            report = validate_split(x, *random_split(n, 0.2, seed=20_000 + s), traj_ids=traj_ids)
             failed += not report.passed
             leak += report.adjacent_fraction > 0
         print(f"| {label} | {n} | {failed / 200:.1%} | {leak / 200:.1%} |")
+    print()
+
+
+def markov_flag(n, on, lag1, g):
+    up, down = on * (1 - lag1), (1 - on) * (1 - lag1)
+    flag = np.zeros(n)
+    flag[0] = g.random() < on
+    u = g.random(n)
+    for t in range(1, n):
+        flag[t] = (u[t] >= down) if flag[t - 1] else (u[t] < up)
+    return flag
+
+
+def leaky_frames():
+    print("### Random splits that leak: share caught over 50 repeats\n")
+    print("| features | frames | caught | median window |")
+    print("| --- | --- | --- | --- |")
+
+    def stuck(g, s):
+        levels = np.repeat(g.normal(size=(10, 3)), 500, axis=0)
+        return levels + g.normal(size=(5000, 3)), np.repeat(np.arange(10), 500)
+
+    def stuck_flags(g, s):
+        occupancy = np.repeat(g.choice([0.02, 0.3], (10, 3)), 500, axis=0)
+        return (g.random(occupancy.shape) < occupancy) * 1.0, np.repeat(np.arange(10), 500)
+
+    def dense_contact(g, s):
+        return np.column_stack([markov_flag(300, 0.5, 0.5, g), g.normal(size=(300, 49))]), None
+
+    def sparse_slow_values(g, s):
+        values = 2.0 + ar1(0.995, 4000, n_features=3, seed=s)
+        return np.where(g.random((4000, 3)) < 0.9, 0.0, values), None
+
+    def anticorrelated(g, s):
+        return ar1(-0.9, 5000, seed=s), None
+
+    def oscillating(g, s):
+        r = 0.98
+        return ar2(2 * r * np.cos(np.pi / 2), -r * r, 5000, seed=s), None
+
+    def heavy_noise(g, s):
+        return ar1(0.95, 1000, seed=s)[:, 0] + 0.3 * g.standard_cauchy(1000), None
+
+    def short(g, s):
+        return ar1(0.6, 100, n_features=3, seed=s), None
+
+    kinds = (
+        ("3 Gaussian, trajectories at different levels (10 x 500)", stuck),
+        ("3 binary, trajectories at 2% or 30% ones (10 x 500)", stuck_flags),
+        ("persistent contact (50% on, lag-1 correlation 0.5) + 49 Gaussian", dense_contact),
+        ("3 zero 90% of the time, values AR(1) 0.995", sparse_slow_values),
+        ("anticorrelated AR(1), phi = -0.9", anticorrelated),
+        ("oscillation, period 4, damping 0.98", oscillating),
+        ("AR(1) 0.95 under Cauchy noise", heavy_noise),
+        ("3 AR(1) 0.6", short),
+    )
+    for label, make in kinds:
+        caught, windows = 0, []
+        for s in range(50):
+            g = np.random.default_rng(30_000 + s)
+            x, traj_ids = make(g, s)
+            report = validate_split(x, *random_split(len(x), 0.2, seed=s), traj_ids=traj_ids)
+            caught += report.adjacent_fraction > 0
+            windows.append(report.window)
+        n = len(x)
+        print(f"| {label} | {n} | {caught / 50:.0%} | {np.median(windows):.0f} |")
     print()
 
 
@@ -239,4 +319,5 @@ if __name__ == "__main__":
     shift_check()
     sparse_sets()
     independent_frames()
+    leaky_frames()
     alanine()

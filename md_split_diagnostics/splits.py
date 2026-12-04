@@ -98,17 +98,24 @@ def _blocked_one(
     """Blocked split of one trajectory, as frame offsets from its first frame."""
     n_test = int(round(n_frames * test_frac))
     n_gap = int(np.ceil(gap))
+    frames = f"{n_frames} frame is" if n_frames == 1 else f"{n_frames} frames are"
+    if n_frames - n_gap < 2:
+        # No test_frac leaves one train frame, the gap and one test frame.
+        fix = f"; lower gap to at most {n_frames - 2}" if n_frames >= 2 else ""
+        raise ValueError(
+            f"{frames} too few for gap={gap}: no test_frac leaves room for a training frame, "
+            f"{n_gap} gap frames and a test frame{fix}"
+        )
     if n_test == 0:
         raise ValueError(
-            f"{n_frames} frames are too few for test_frac={test_frac}: it rounds to 0 test "
-            f"frames; raise test_frac above {0.5 / n_frames:.3g}"
+            f"{frames} too few for test_frac={test_frac}: it rounds to 0 test frames; raise "
+            f"test_frac above {0.5 / n_frames:.3g}"
         )
     train_idx = np.arange(0, n_frames - n_test - n_gap)
     test_idx = np.arange(n_frames - n_test, n_frames)
     if train_idx.size == 0:
         raise ValueError(
-            f"{n_frames} frames are too few for test_frac={test_frac} and gap={gap}: "
-            f"{n_test} test and {n_gap} gap frames leave no training frames; lower test_frac "
-            "or gap"
+            f"{frames} too few for test_frac={test_frac} and gap={gap}: {n_test} test and "
+            f"{n_gap} gap frames leave no training frames; lower test_frac or gap"
         )
     return train_idx, test_idx

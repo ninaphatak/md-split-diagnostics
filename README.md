@@ -43,6 +43,13 @@ if not report.passed:
 4 leaves a margin, since the correlation time is itself an estimate.
 `np.nanmax` skips features that never vary, whose `tau_int` is NaN.
 
+A feature's correlation time, its memory in `report.memory`, is usually its
+`tau_int`, but it can be longer: when the feature's ranks stay correlated for
+longer (heavy-tailed noise can hide a slow motion from `tau_int`), or when its
+autocorrelation changes sign. Alanine dipeptide's `cos_phi` alone has
+`tau_int` = 65 frames but a memory of 103. If the split fails on leakage,
+rebuild it with `gap=4 * np.nanmax(report.memory)`.
+
 For several trajectories, concatenate them and pass `traj_ids`, an integer
 label per frame. Every function then keeps lags, gaps and neighbourhoods inside
 one trajectory.
@@ -127,12 +134,13 @@ results and with emcee and pymbar, and cites the methods. In brief:
   sample mean to within 2% (the observed spread itself carries about 3%
   sampling error); from one trajectory, its prediction scatters by about 19%
   (one standard deviation).
-- **Leakage check.** Random splits of independent frames fail on leakage at
-  most at about the test's level, 5%: 1% or fewer for continuous features with
-  1000 or more frames, a few percent for short data and for discrete features
-  such as contact flags. Random splits of anticorrelated, oscillating or
-  spread-switching features, whose `tau_int` alone can be near or below 0.5,
-  fail as they should.
+- **Leakage check.** Random splits of independent frames fail on leakage in
+  at most about 5% of cases (the test's level), whether there is one
+  trajectory or a hundred short ones, the trajectories differ in spread, or the
+  features are heavy-tailed, binary, counts or mostly zero. Random splits that
+  leak are caught in the tests: trajectories stuck at different levels,
+  persistent contacts, slow values of a feature that is mostly zero, and
+  anticorrelated, oscillating or heavy-tailed features.
 - **Distribution-shift check.** For Gaussian-like features it is conservative:
   it almost never flagged a stationary blocked split, including sets that use
   only every 10th frame, and with slow features it can miss moderate shifts.
@@ -162,33 +170,43 @@ results and with emcee and pymbar, and cites the methods. In brief:
 A split passes when both checks pass.
 
 1. **Leakage.** No test frame may have a train frame within
-   `round(gap_factor * (tau_int - 0.5))` frames in the same trajectory, using
-   the slowest feature that is autocorrelated at all. `gap_factor` defaults to 3.
-   A feature counts as autocorrelated when a test at lags 1-10 rejects
-   independence at `alpha / n_features`: Ljung-Box on its normal scores (ranks
-   within each trajectory, mapped to a normal distribution) and on their size
-   for continuous features, and a count of events falling close together,
-   against random placement, for discrete ones such as contact flags. So
-   independent frames need no gap, except when a feature passes the test by
-   chance. A feature's memory, used in place of `tau_int` in the window, is
-   the longest of `tau_int` of the feature, of its normal scores and of their
-   size, which stays correlated for anticorrelated or oscillating motion.
+   `round(gap_factor * (memory - 0.5))` frames in the same trajectory, using
+   the feature with the longest memory among those that are autocorrelated at
+   all. `gap_factor` defaults to 3. A feature counts as autocorrelated when a
+   test at lags 1-10 rejects independence at `alpha / n_features`: a
+   Ljung-Box statistic that stays valid when the variance changes between
+   frames or trajectories (Dalla, Giraitis and Phillips 2022), on its normal
+   scores (ranks over all frames, mapped to a normal distribution), with
+   permutation p-values near the threshold on data of up to 1000 frames.
+   Features that sit at one value most of the time with too few other frames
+   for that test (contact flags, counts, mostly-zero features) are tested by
+   how often those frames fall 1-10 frames apart, against placing them at
+   random, and by whether their values persist. So independent frames need no
+   gap, except when a feature passes the test by chance. A feature's memory is
+   its `tau_int`, unless its ranks stay correlated more than 1.25 times
+   longer, its autocorrelation changes sign and `1/2 + sum |rho(k)|` is that
+   much longer, or the values it takes away from its usual value stay
+   correlated that much longer.
 2. **Distribution shift.** Each feature's train and test distributions are
    compared with a two-sample KS test. Correlated frames make the ordinary
    p-value far too small, so the test uses each set's effective sample size
    instead of its frame count: `n^2 / (n + 2 sum_k P(k) rho(k))`, where `P(k)`
    counts the set's frame pairs `k` apart. For a contiguous block that is about
-   `n / (2 * tau_int)`. The size is computed for the feature and for its
-   indicators `1{x <= u}` at five quantiles, and the smallest is used, because
-   the KS statistic is built from those indicators. The split fails if any
-   feature has `p < alpha / n_features` (`alpha` defaults to 0.05).
+   `n / (2 * tau_int)`. For a feature that this size would fail, the size is
+   also computed for its indicators `1{x <= u}` at five quantiles, and each set
+   uses the smallest, because the KS statistic is built from those indicators.
+   Smaller sizes can only raise p, so a passing feature's `ks_pvalue` is a
+   lower bound. The split fails if any feature has `p < alpha / n_features`
+   (`alpha` defaults to 0.05).
 
 Here `tau_int` and `rho(k)` are estimated on each trajectory's span from its
 first to its last train or test frame, with each frame centred on the mean of
-its own set. Frames skipped by strided or sparse sets, and short gaps, are
-centred with the set they follow; a long gap gets its own mean when that
-removes a level change inside it. A shift between train and test then shows up
-as a shift, rather than as a long correlation time that would hide it.
+its own set. Frames in neither set are centred with the set they follow. Long
+gaps (longer than 50 frames and than 5 times the spacing of the frames around
+them) are also cut out, and that estimate is used when it is reliable and
+more than 1.5 times lower, the mark of a level change or transient inside a
+gap. A shift between train and test then shows up as a shift, rather than as a
+long correlation time that would hide it.
 
 ## Reading the results
 
@@ -205,14 +223,14 @@ as a shift, rather than as a long correlation time that would hide it.
   and the variance of a mean is `var(x) * 2 * tau_int / n`.
 - Frames of one trajectory must be contiguous and in time order.
 - Estimating `tau_int` needs trajectories much longer than `tau_int` itself. A
-  `DiagnosticWarning` says when the trajectory ends cost the sum more than 2%:
-  for one trajectory, when it is shorter than 50 `tau_int`; otherwise when the
-  trajectory ends cost more than 5% of `tau_int` at the lags summed (short
-  trajectories next to long ones, or a slow tail). It also warns when the
-  autocorrelation never decayed to noise. A process slower than your
-  trajectories cannot be detected from them, and a slow motion with a small
-  share of the variance can be half of its true value or less without any
-  warning.
+  `DiagnosticWarning` says when more than 2% of the frames lie within
+  `tau_int - 1/2` frames of the start of their trajectory (for one trajectory,
+  when it is shorter than 50 `tau_int`), or when the trajectory ends cost more
+  than 5% of `tau_int` at the lags summed (short trajectories next to long
+  ones, or a slow tail). It also warns when the autocorrelation never decayed
+  to noise. A process slower than your trajectories cannot be detected from
+  them, and a slow motion with a small share of the variance can be half of
+  its true value or less without any warning.
 - Version 0.1.0 used Sokal's window by default. It can miss a slow process
   that carries little of the variance, so from 0.2.0 Geyer's estimator is the
   default (see [validation](docs/validation.md#2-two-time-scales-why-geyer-is-the-default)).
@@ -220,13 +238,20 @@ as a shift, rather than as a long correlation time that would hide it.
   sum can stop early or its monotone step can cut a slow tail. The package
   catches gross cases and warns, but the block-average check needs
   trajectories many times longer than the slowest motion, and milder cases can
-  stay 25-65% low.
+  stay well below the truth without a warning (by as much as 78% in the
+  tests).
 - On short single trajectories, centring train and test on their own means
-  biases `tau_int` a little low (about 7% at 50-75 `tau_int`); use a
-  `gap_factor` of 4 or more there.
+  biases `tau_int` low (about 7% on average at 50-75 `tau_int`, more on some
+  draws); use a `gap_factor` of 4 or more there.
+- A feature that changes sign quickly (anticorrelated or oscillating) gets a
+  memory of `1/2 + sum |rho(k)|`. For an oscillation, that is shorter than the
+  time its envelope takes to decay (about half of it for a period of 4 frames),
+  so use a larger `gap_factor` for features that resolve vibrations.
 - The distribution-shift check is conservative for Gaussian-like features, and
   much more so for discrete ones; a pass on a slow feature means no evidence of
-  a shift, not proof there is none.
+  a shift, not proof there is none. A binary feature that is 1 in 1% of train
+  frames and 2% of test frames usually passes; a two-proportion test would
+  catch it.
 - `tau_int` is floored at `1 / (2 log10 n)`, as Stan caps its effective sample
   size, so an anticorrelated feature never gets an error bar of zero.
 - With several trajectories, each is centred on the mean of all the data, so

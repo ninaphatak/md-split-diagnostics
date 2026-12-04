@@ -27,7 +27,7 @@ def main() -> None:
         print(f"  {name}: tau_int = {t:7.1f} frames, effective samples = {e:8.0f}")
 
     # validate_split asks for 3 tau_int; 4 leaves a margin, since tau_int is an estimate.
-    gap = int(np.ceil(4 * tau.max()))
+    gap = int(np.ceil(4 * np.nanmax(tau)))
     splits = {
         "random frames": random_split(ds.n_frames, 0.2, seed=0),
         "blocked, no gap": blocked_split(ds.n_frames, 0.2, gap=0, traj_ids=ds.traj_ids),

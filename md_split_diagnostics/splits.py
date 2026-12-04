@@ -74,7 +74,12 @@ def blocked_split(
     train_indices = []
     test_indices = []
     for run in runs(traj_ids):
-        train_idx, test_idx = _blocked_one(run.stop - run.start, test_frac, gap)
+        try:
+            train_idx, test_idx = _blocked_one(run.stop - run.start, test_frac, gap)
+        except ValueError as err:
+            raise ValueError(
+                f"trajectory {traj_ids[run.start]} (frames {run.start} to {run.stop - 1}): {err}"
+            ) from None
         train_indices.append(train_idx + run.start)
         test_indices.append(test_idx + run.start)
 
@@ -93,8 +98,8 @@ def _blocked_one(
 
     if train_idx.size == 0 or test_idx.size == 0:
         raise ValueError(
-            f"Not enough frames for blocked split: n_frames={n_frames}, "
-            f"test_frac={test_frac}, gap={gap}"
+            f"its {n_frames} frames are too few for test_frac={test_frac} and gap={gap}; "
+            "leave it out, or lower test_frac or gap"
         )
 
     return train_idx, test_idx

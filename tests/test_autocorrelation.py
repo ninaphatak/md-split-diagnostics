@@ -52,10 +52,11 @@ def test_autocovariance_does_not_cross_trajectory_boundary():
     two_traj, two_pairs = _autocovariance(centred, runs(np.array([0, 0, 1, 1])))
     # Lag 1: 1*3 + 3*(-2) + (-2)*(-2) in one trajectory; the 3*(-2) pair
     # straddles the boundary and must be dropped with two. Every lag is
-    # divided by the 4 frames.
+    # divided by the 4 frames; lag 0 is (1 + 9 + 4 + 4) / 4. (_centre also
+    # scales the column, which cancels in these ratios.)
     assert one_pairs[1] == 3 and two_pairs[1] == 2
-    assert one_traj[1, 0] == pytest.approx((3 - 6 + 4) / 4)
-    assert two_traj[1, 0] == pytest.approx((3 + 4) / 4)
+    assert one_traj[1, 0] / one_traj[0, 0] == pytest.approx((3 - 6 + 4) / 18)
+    assert two_traj[1, 0] / two_traj[0, 0] == pytest.approx((3 + 4) / 18)
     assert two_traj.shape == (2, 1)
 
 

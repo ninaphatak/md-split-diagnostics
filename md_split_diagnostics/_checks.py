@@ -51,13 +51,19 @@ def _as_whole_numbers(arr: np.ndarray, name: str, what: str) -> np.ndarray:
         return arr.astype(np.int64)
     if np.issubdtype(arr.dtype, np.complexfloating):
         raise ValueError(f"{name} must be {what}, got complex values")
-    bad = ~np.isfinite(arr) | (np.abs(arr) >= _EXACT_FLOAT_INT) | (arr != np.round(arr))
-    if bad.any():
-        example = arr.ravel()[np.flatnonzero(bad.ravel())[0]]
-        raise ValueError(
-            f"{name} must be {what}, but it holds {int(bad.sum())} value(s) that are not "
-            f"whole numbers, e.g. {example!r}"
-        )
+    flat = arr.ravel()
+    for bad, problem in (
+        (~np.isfinite(flat), "NaN or infinite"),
+        (np.abs(flat) >= _EXACT_FLOAT_INT, "too large to hold exactly as floats"),
+        (flat != np.round(flat), "not whole numbers"),
+    ):
+        bad = bad & np.isfinite(flat) if problem != "NaN or infinite" else bad
+        if bad.any():
+            first = int(np.flatnonzero(bad)[0])
+            raise ValueError(
+                f"{name} must be {what}, but {int(bad.sum())} value(s) are {problem}; the "
+                f"first is {flat[first]!r}, at position {first}"
+            )
     return arr.astype(np.int64)
 
 

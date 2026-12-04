@@ -14,7 +14,7 @@ import warnings
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.stats import chi2, ks_2samp, kstwobign
+from scipy.stats import chi2, ks_2samp, kstwobign, norm, rankdata
 
 from ._checks import (
     DiagnosticWarning,
@@ -49,14 +49,32 @@ MIN_TAUS_PER_TRAJECTORY = 50
 # A block average is trusted when its blocks are at least this many tau_int long.
 MIN_BLOCK_TAUS = 10
 
+# Share of tau_int that short trajectories next to long ones may cost before a
+# warning. Noise at long lags reaches about 2.5% even for equal lengths; real
+# losses from mixed lengths in the tests were 10% or more.
+MIXED_LOSS_LIMIT = 0.05
+
 # Block-averaging cross-check: at least this many blocks, and the block
 # estimate must exceed the autocorrelation sum by this factor to replace it.
 MIN_BLOCKS = 64
 BLOCK_RATIO = 2.0
 
+# Geyer's monotone step is dropped when the sum without it is this much larger.
+UNCAP_RATIO = 1.25
+
 # Number of lags in the Ljung-Box test that decides whether a feature is
 # autocorrelated at all before it may set a leakage window.
 LJUNG_BOX_LAGS = 10
+
+# A feature whose variance is carried by fewer frames than this (its
+# participation ratio) cannot be tested for autocorrelation reliably.
+MIN_PARTICIPATION = 50
+
+# Quantiles at which the shift check also sizes the KS test by indicators.
+INDICATOR_QUANTILES = (0.1, 0.25, 0.5, 0.75, 0.9)
+
+# Group label of frames in neither the train nor the test set.
+UNUSED = 2
 
 
 def _as_2d(x: np.ndarray) -> np.ndarray:
@@ -69,20 +87,25 @@ def _as_2d(x: np.ndarray) -> np.ndarray:
     return x
 
 
-def _cross_correlate(a: np.ndarray, b: np.ndarray, n_lags: int) -> np.ndarray:
-    """sum_t a[t] * b[t + k] for k = 0 .. n_lags - 1, along axis 0, via FFT."""
+def _autocorrelate(a: np.ndarray, n_lags: int) -> np.ndarray:
+    """sum_t a[t] * a[t + k] for k = 0 .. n_lags - 1, along axis 0, with one FFT."""
     nfft = 1 << (2 * len(a) - 1).bit_length()  # zero-pad so lags do not wrap
-    spectrum = np.fft.rfft(a, n=nfft, axis=0).conj() * np.fft.rfft(b, n=nfft, axis=0)
-    return np.fft.irfft(spectrum, n=nfft, axis=0)[:n_lags]
+    spectrum = np.fft.rfft(a, n=nfft, axis=0)
+    return np.fft.irfft(spectrum.real**2 + spectrum.imag**2, n=nfft, axis=0)[:n_lags]
 
 
 def _centre(x: np.ndarray, groups: np.ndarray) -> np.ndarray:
-    """Subtract from each frame the mean of its group.
+    """Scale each column to at most 1 in size, then subtract each frame's group mean.
 
-    The group's first frame is subtracted before the mean is taken, so a
-    column that is constant within a group becomes exactly zero there, and a
-    large offset does not cost precision.
+    Every quantity computed from the result is a ratio to the variance, so the
+    scaling changes nothing except that very large or very small values cannot
+    overflow or underflow. The group's first frame is subtracted before the
+    mean is taken, so a column that is constant within a group becomes
+    exactly zero there, and a large offset does not cost precision.
     """
+    scale = np.max(np.abs(x), axis=0)
+    scale[scale == 0] = 1.0
+    x = x / scale
     out = np.empty_like(x)
     for g in np.unique(groups):
         sel = groups == g
@@ -120,46 +143,65 @@ def _autocovariance(
     acov = np.zeros((longest, centred.shape[1]))
     for s in segments:
         m = s.stop - s.start
-        acov[:m] += _cross_correlate(centred[s], centred[s], m)
+        acov[:m] += _autocorrelate(centred[s], m)
     return acov / len(centred), _pairs_per_lag(lengths, longest)
 
 
-def _geyer_tau(rho: np.ndarray) -> tuple[float, bool, int]:
+def _geyer_tau(rho: np.ndarray, n: int | None = None) -> tuple[float, bool, int, bool]:
     """Geyer's initial monotone sequence estimate of tau_int from rho(0..).
 
     Pairs Gamma_m = rho(2m) + rho(2m+1) are positive and decreasing for a
     reversible process; the sum stops at the first non-positive pair, and
-    later pairs are capped by earlier ones. Returns (tau, truncated,
-    last_lag): truncated is False if no pair ever turned non-positive, and
-    last_lag is the largest lag in the sum.
+    later pairs are capped by earlier ones (the monotone step). When the
+    pairs dip and then recover, as an oscillating autocorrelation that stays
+    positive does, the cap discards a real slow tail. So the uncapped
+    (initial positive sequence) sum is returned instead when it is more than
+    UNCAP_RATIO times the capped one and some pair rises above the running
+    minimum by more than 4 standard errors, so that noise alone does not
+    trigger it. The standard error comes from Bartlett's formula,
+    var(rho_k) ~ (1 + 2 sum rho^2) / n, with n the number of frames.
+
+    Returns (tau, truncated, last_lag, uncapped): truncated is False if no
+    pair ever turned non-positive, last_lag is the largest lag in the sum,
+    and uncapped says whether the monotone step was dropped.
     """
     m = len(rho) // 2
     if m == 0:
-        return 0.5, False, 0
+        return 0.5, False, 0, False
     gamma = rho[0 : 2 * m : 2] + rho[1 : 2 * m : 2]
     nonpositive = np.flatnonzero(gamma <= 0)
     stop = int(nonpositive[0]) if nonpositive.size else m
-    gamma = np.minimum.accumulate(gamma[:stop])
     # 1/2 + sum_{k>=1} rho(k) = sum_{k>=0} rho(k) - 1/2
-    return float(gamma.sum() - 0.5), bool(nonpositive.size), max(2 * stop - 1, 0)
+    running_min = np.minimum.accumulate(gamma[:stop])
+    capped = float(running_min.sum() - 0.5)
+    uncapped = float(gamma[:stop].sum() - 0.5)
+    last_lag = max(2 * stop - 1, 0)
+    if n and stop > 1 and uncapped > UNCAP_RATIO * max(capped, 0.5):
+        var_rho = (1.0 + 2.0 * np.sum(rho[1 : last_lag + 1] ** 2)) / n
+        # A pair's error is about twice rho's (its two terms err together), and
+        # a rise compares two pairs, so its standard error is about sqrt(8 var).
+        rise = float(np.max(gamma[:stop] - running_min))
+        if rise > 4.0 * np.sqrt(8.0 * var_rho):
+            return uncapped, bool(nonpositive.size), last_lag, True
+    return capped, bool(nonpositive.size), last_lag, False
 
 
-def _sokal_tau(rho: np.ndarray, c: float) -> tuple[float, bool, int]:
+def _sokal_tau(rho: np.ndarray, c: float) -> tuple[float, bool, int, bool]:
     """Sokal's self-consistent window: the smallest M with M >= c * tau_int(M)."""
     running = np.cumsum(rho) - 0.5  # running[M] = 1/2 + sum_{k=1..M} rho(k)
     ok = np.arange(len(rho)) >= c * running
     window = int(np.argmax(ok)) if ok.any() else len(rho) - 1
-    return float(running[window]), bool(ok.any()), window
+    return float(running[window]), bool(ok.any()), window, False
 
 
-def _block_tau(
-    centred: np.ndarray, segments: list[slice], variance: np.ndarray
-) -> tuple[np.ndarray | None, int]:
+def _block_tau(centred: np.ndarray, segments: list[slice]) -> tuple[np.ndarray | None, int]:
     """tau_int from the variance of block means (Flyvbjerg and Petersen 1989).
 
     Uses the largest power-of-two block length b that still gives at least
     MIN_BLOCKS whole blocks inside trajectories:
-    tau_int ~ b * var(block means) / (2 * var(x)).
+    tau_int ~ b * mean(block mean^2) / (2 * mean square of the frames in whole blocks).
+    Normalising by the frames that form the blocks, not by all frames, keeps
+    trajectories of different amplitude from distorting the ratio.
     Returns (None, 0) when there is too little data.
     """
     lengths = np.array([s.stop - s.start for s in segments])
@@ -169,13 +211,18 @@ def _block_tau(
     if b < 2:
         return None, 0
     means = []
+    square = np.zeros(centred.shape[1])
+    count = 0
     for s in segments:
         k = (s.stop - s.start) // b
         if k:
-            means.append(centred[s][: k * b].reshape(k, b, -1).mean(axis=1))
+            blocks = centred[s][: k * b]
+            means.append(blocks.reshape(k, b, -1).mean(axis=1))
+            square += (blocks**2).sum(axis=0)
+            count += k * b
     means = np.concatenate(means)
     with np.errstate(divide="ignore", invalid="ignore"):
-        tau = b * np.mean(means**2, axis=0) / (2.0 * variance)
+        tau = b * np.mean(means**2, axis=0) / (2.0 * square / count)
     return tau, b
 
 
@@ -186,11 +233,13 @@ class _TauEstimate:
     pairs: np.ndarray  # number of pairs of frames at each lag
     last_lag: np.ndarray  # largest lag in the truncated sum, per feature
     truncated: np.ndarray  # False where the sum never reached noise
+    uncapped: np.ndarray  # True where Geyer's monotone step was dropped
     from_blocks: np.ndarray  # True where the block-average value replaced the sum
     tau_sum: np.ndarray  # the truncated-sum estimate before any replacement
     block_size: int
     lengths: np.ndarray  # trajectory lengths
     zero: np.ndarray  # True where the centred feature is exactly zero
+    method: str
 
 
 def _estimate_tau(
@@ -214,16 +263,15 @@ def _estimate_tau(
     tau_sum = np.full(n_features, np.nan)
     last_lag = np.zeros(n_features, dtype=int)
     truncated = np.ones(n_features, dtype=bool)
+    uncapped = np.zeros(n_features, dtype=bool)
     for j in np.flatnonzero(~zero):
         rho = acov[:, j] / acov[0, j]
         if method == "geyer":
-            tau_sum[j], truncated[j], last_lag[j] = _geyer_tau(rho)
+            tau_sum[j], truncated[j], last_lag[j], uncapped[j] = _geyer_tau(rho, len(x))
         else:
-            tau_sum[j], truncated[j], last_lag[j] = _sokal_tau(rho, c)
+            tau_sum[j], truncated[j], last_lag[j], uncapped[j] = _sokal_tau(rho, c)
 
-    tau_blocks, block_size = (
-        _block_tau(centred, segments, acov[0]) if check_blocks else (None, 0)
-    )
+    tau_blocks, block_size = _block_tau(centred, segments) if check_blocks else (None, 0)
     from_blocks = np.zeros(n_features, dtype=bool)
     if tau_blocks is not None:
         from_blocks = ~zero & (tau_blocks > BLOCK_RATIO * np.maximum(tau_sum, 0.5))
@@ -236,35 +284,59 @@ def _estimate_tau(
         pairs=pairs,
         last_lag=last_lag,
         truncated=truncated,
+        uncapped=uncapped & ~from_blocks,
         from_blocks=from_blocks,
         tau_sum=tau_sum,
         block_size=block_size,
         lengths=lengths,
         zero=zero,
+        method=method,
     )
 
 
 def _warn_unreliable(est: _TauEstimate, names: list[str], stacklevel: int) -> None:
-    """Emit DiagnosticWarnings for block replacements and too-short trajectories."""
+    """Emit DiagnosticWarnings for replaced estimates and too-short trajectories."""
     stacklevel += 1
     if est.from_blocks.any():
         cols = np.flatnonzero(est.from_blocks)
         details = ", ".join(
-            f"{names[j]}: {est.tau_sum[j]:.1f} -> {est.tau[j]:.1f}" for j in cols[:10]
+            f"{names[j]}: {est.tau_sum[j]:.1f} (sum stopped at lag {est.last_lag[j]}) -> "
+            f"{est.tau[j]:.1f}"
+            for j in cols[:10]
         )
+        if est.method == "sokal":
+            cause = (
+                "Sokal's window closed before the correlation had decayed. This usually "
+                "means a fast motion carries most of the variance and the window closed "
+                "before a slow component was summed; method='geyer' avoids this. An "
+                "oscillating autocorrelation can also cause it."
+            )
+        else:
+            cause = (
+                "Geyer's sum stopped at the first non-positive pair of autocorrelations. "
+                "This happens when the autocorrelation oscillates, for example when frames "
+                "resolve vibrations."
+            )
         warnings.warn(
             f"for feature(s) {list_some(names[j] for j in cols)}, averaging over blocks of "
             f"{est.block_size} frames gives a tau_int more than {BLOCK_RATIO:g} times the "
-            f"autocorrelation sum ({details}). This happens when the autocorrelation "
-            "oscillates, for example when frames resolve vibrations, and the sum stops "
-            "early. The block-average value is used.",
+            f"autocorrelation sum ({details}). {cause} The block-average value is used.",
+            DiagnosticWarning,
+            stacklevel=stacklevel,
+        )
+    if est.uncapped.any():
+        cols = np.flatnonzero(est.uncapped)
+        warnings.warn(
+            f"for feature(s) {list_some(names[j] for j in cols)}, the autocorrelation dips "
+            "and recovers while staying positive, as an oscillating one does, so Geyer's "
+            "monotone step would have cut its slow tail. The sum without that step is used.",
             DiagnosticWarning,
             stacklevel=stacklevel,
         )
     reasons = _unreliable_reasons(est)
     if reasons:
         cols = list(reasons)
-        worst = cols[int(np.nanargmax(est.tau[cols]))]
+        worst = cols[int(np.argmax(np.nan_to_num(est.tau[cols], nan=-1.0)))]
         warnings.warn(
             f"the trajectories are too short to estimate tau_int reliably for feature(s) "
             f"{list_some(names[j] for j in cols)}. For {names[worst]}, tau_int ~ "
@@ -276,25 +348,55 @@ def _warn_unreliable(est: _TauEstimate, names: list[str], stacklevel: int) -> No
 
 
 def _unreliable_reasons(est: _TauEstimate) -> dict[int, str]:
-    """Why each feature's tau_int cannot be trusted, if it cannot."""
+    """Why each feature's tau_int cannot be trusted, if it cannot.
+
+    Two tests measure what the trajectory ends cost the sum. First, the share
+    of frames within one tau_int of the start of their trajectory,
+    sum_i min(m_i, tau) / n, must not exceed 1/50; for one trajectory that is
+    the rule that it be at least 50 tau_int long. Second, short trajectories
+    next to long ones shrink the long lags they cannot reach: each lag k of
+    the estimator is divided by all n frames, but short trajectories supply
+    fewer pairs than one trajectory of n frames would, so the sum loses about
+    sum_k rho(k) ((n - k) / pairs_k - 1) over the lags summed. That loss must
+    not exceed MIXED_LOSS_LIMIT of tau_int. It is zero for one trajectory, so
+    noise at long lags cannot trip it there, and it catches slow tails of any
+    shape that the sum reached.
+    """
     reasons = {}
-    total = est.lengths.sum()
+    n = est.lengths.sum()
+    limit = 1.0 / MIN_TAUS_PER_TRAJECTORY
     for j in np.flatnonzero(~est.zero):
         tau = est.tau[j]
-        near_start = np.minimum(est.lengths, tau).sum() / total
-        if est.from_blocks[j] and est.block_size < MIN_BLOCK_TAUS * tau:
-            reasons[j] = (
-                f"the block average used blocks of only {est.block_size} frames, "
-                f"fewer than {MIN_BLOCK_TAUS} tau_int"
-            )
-        elif not est.from_blocks[j] and not est.truncated[j]:
+        if est.from_blocks[j]:
+            if est.block_size < MIN_BLOCK_TAUS * tau:
+                reasons[j] = (
+                    f"the block average used blocks of only {est.block_size} frames, "
+                    f"fewer than {MIN_BLOCK_TAUS} tau_int"
+                )
+            continue
+        if not est.truncated[j]:
             reasons[j] = "its autocorrelation had not decayed to noise within the trajectories"
-        elif near_start > 1.0 / MIN_TAUS_PER_TRAJECTORY:
+            continue
+        near_start = float(np.minimum(est.lengths, tau).sum() / n)
+        if near_start > limit:
             reasons[j] = (
-                f"{near_start:.0%} of the frames lie within one tau_int of the start of their "
-                f"trajectory (the limit is {1 / MIN_TAUS_PER_TRAJECTORY:.0%}; for one "
-                f"trajectory, that means it must be at least {MIN_TAUS_PER_TRAJECTORY} tau_int "
-                "long)"
+                f"{near_start:.1%} of the frames lie within one tau_int of the start of their "
+                f"trajectory, more than the {limit:.0%} allowed (for one trajectory, that "
+                f"means it is shorter than {MIN_TAUS_PER_TRAJECTORY} tau_int)"
+            )
+            continue
+        k = int(est.last_lag[j])
+        if k < 1 or tau <= 0:
+            continue
+        lags = np.arange(1, k + 1)
+        weights = np.clip((n - lags) / est.pairs[1 : k + 1] - 1.0, 0.0, None)
+        rho = est.acov[1 : k + 1, j] / est.acov[0, j]
+        lost = float(np.dot(rho, weights))
+        if lost > MIXED_LOSS_LIMIT * tau:
+            reasons[j] = (
+                f"short trajectories next to longer ones cost an estimated {lost / tau:.1%} "
+                f"of it at the lags they cannot reach, more than the {MIXED_LOSS_LIMIT:.0%} "
+                "allowed"
             )
     return reasons
 
@@ -355,17 +457,20 @@ def integrated_autocorrelation_time(
     ``"sokal"``
         Sokal's automatic window (Sokal 1997): the smallest M with
         M >= c * tau_int(M), with c = 5 unless given. It works well for a
-        single time scale but can stop far too early when a fast process
-        dominates the variance; see docs/validation.md.
+        single positively correlated time scale, but it can stop far too
+        early when a fast process dominates the variance (docs/validation.md),
+        and for anticorrelated data it returns about 0.
 
     Both rules can stop early when the autocorrelation oscillates, for
     example when frames are saved finely enough to resolve vibrations. As a
     cross-check, tau_int is also estimated from the variance of block means
     (Flyvbjerg and Petersen 1989), with blocks as long as the data allow
     (at least 64 blocks); if that estimate is more than twice the sum, it is
-    used instead and a DiagnosticWarning says so. Pass ``check_blocks=False``
-    to get the truncated sum alone, for example to compare with other
-    implementations.
+    used instead and a DiagnosticWarning says so. When the pairs of Geyer's
+    sum dip and recover while staying positive, its monotone step would cut
+    a slow tail, so the sum without that step is used, again with a warning.
+    Pass ``check_blocks=False`` to get the truncated sum without the block
+    check, for example to compare with other implementations.
 
     With several trajectories, rho(k) is estimated within each trajectory
     and the estimates are combined before truncation: the products at each
@@ -399,11 +504,14 @@ def integrated_autocorrelation_time(
     -----
     DiagnosticWarning
         If a feature never varies; if the block-average cross-check replaced
-        the sum; or if the trajectories are too short for the estimate: more
-        than 1/50 of the frames lie within one tau_int of the start of their
-        trajectory (for one trajectory, shorter than 50 tau_int), the
-        autocorrelation never decayed to noise, or a block average used blocks
-        shorter than 10 tau_int. The estimate is then probably too small.
+        the sum, or the monotone step was dropped; or if the trajectories are
+        too short for the estimate: more than 1/50 of the frames lie within
+        one tau_int of the start of their trajectory (for one trajectory,
+        shorter than 50 tau_int), short trajectories next to long ones lose
+        more than 1/50 of the sum, the autocorrelation never decayed to noise,
+        or a block average used blocks shorter than 10 tau_int. The estimate
+        is then probably too small. No warning is not a guarantee: a slow
+        motion with a small share of the variance can be missed silently.
     """
     return _tau_public(x, traj_ids, c, method, stacklevel=2, check_blocks=check_blocks)[1].tau
 
@@ -572,24 +680,48 @@ def _percent(fraction: float) -> str:
     return f"{fraction:.1%}"
 
 
-def _autocorrelation_pvalue(est: _TauEstimate, n_frames: int) -> np.ndarray:
+def _normal_scores(x: np.ndarray) -> np.ndarray:
+    """Map each column to normal scores of its ranks (ties share their mean rank)."""
+    n = len(x)
+    return norm.ppf((rankdata(x, axis=0) - 0.5) / n)
+
+
+def _autocorrelation_test(
+    x: np.ndarray, traj_ids: np.ndarray, groups: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
     """Ljung-Box p-value per feature for "no autocorrelation at lags 1..10".
 
-    With several trajectories the statistic is sum_k z_k^2, where z_k is
-    rho(k) scaled by its standard error under independence,
-    sqrt(pairs_k) / n_frames, and pairs_k counts the pairs at lag k inside
-    trajectories; for one trajectory this is the Ljung-Box Q. Under
-    independence it follows a chi-squared distribution.
+    The test uses normal scores of each feature, centred on each set's mean, so
+    heavy tails cannot let a few extreme frames dominate it. With several
+    trajectories the statistic is sum_k z_k^2, where z_k is rho(k) scaled by
+    its standard error under independence, sqrt(pairs_k) / n_frames, and
+    pairs_k counts the pairs at lag k inside trajectories; for one
+    trajectory this is the Ljung-Box Q. Under independence it follows a
+    chi-squared distribution.
+
+    That approximation needs many frames to carry the variance. Ties keep a
+    rare binary feature binary after ranking, and a few events then decide
+    the statistic. The second array returned is each feature's participation
+    ratio (sum c^2)^2 / sum c^4, roughly the number of frames that carry its
+    variance (for a rare binary feature, the number of events).
     """
-    p = np.ones(est.acov.shape[1])
+    scores = _normal_scores(x)
+    est = _estimate_tau(scores, traj_ids, groups, check_blocks=False)
+    centred = _centre(scores, groups)
+    squares = centred**2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        participation = squares.sum(axis=0) ** 2 / (squares**2).sum(axis=0)
+    participation = np.nan_to_num(participation, nan=0.0)
+    n_frames = len(x)
+    p = np.ones(x.shape[1])
     h = min(LJUNG_BOX_LAGS, est.acov.shape[0] - 1)
     if h < 1:
-        return p
+        return p, participation
     ok = ~est.zero
     rho = est.acov[1 : h + 1][:, ok] / est.acov[0, ok]
     q = np.sum(rho**2 * (n_frames**2 / est.pairs[1 : h + 1])[:, None], axis=0)
     p[ok] = chi2.sf(q, df=h)
-    return p
+    return p, participation
 
 
 def _effective_sizes(
@@ -603,29 +735,86 @@ def _effective_sizes(
     n_eff = n^2 / (n + 2 sum_k P(k) rho(k)) independent frames; for a
     contiguous block this is n / (2 tau_int), and for a sparse or strided set
     it is correspondingly larger. The sum runs to the lag where tau_int's sum
-    stopped. Where the block-average value replaced the sum, n / (2 tau_int)
-    is used.
+    stopped. Where the block-average value replaced the sum, it runs to the
+    block length b with the weights (1 - k/b) that block means apply.
     """
     n = len(idx)
     n_features = est.acov.shape[1]
-    n_lags = int(est.last_lag.max()) + 1
+    max_lag = est.acov.shape[0] - 1
+    block_lag = min(est.block_size - 1, max_lag) if est.from_blocks.any() else 0
+    n_lags = max(int(est.last_lag.max()), block_lag) + 1
     mask = np.zeros(n_frames)
     mask[idx] = 1.0
     pairs = np.zeros(n_lags)
     for s in segments:
         m = min(s.stop - s.start, n_lags)
-        pairs[:m] += _cross_correlate(mask[s], mask[s], m)
+        pairs[:m] += _autocorrelate(mask[s], m)
     pairs = np.round(pairs)
 
     sizes = np.full(n_features, float(n))
     for j in np.flatnonzero(~est.zero):
         if est.from_blocks[j]:
-            sizes[j] = n / (2.0 * max(est.tau[j], 0.5))
-            continue
-        k = int(est.last_lag[j])
+            k = block_lag
+            weights = 1.0 - np.arange(1, k + 1) / est.block_size
+        else:
+            k = int(est.last_lag[j])
+            weights = np.ones(k)
         rho = est.acov[1 : k + 1, j] / est.acov[0, j]
-        sizes[j] = n**2 / max(n + 2.0 * np.dot(pairs[1 : k + 1], rho), 1e-12)
-    return np.clip(sizes, 1.0, float(n))
+        sizes[j] = n**2 / max(n + 2.0 * np.dot(pairs[1 : k + 1] * weights, rho), 1e-12)
+    return np.clip(np.nan_to_num(sizes, nan=1.0), 1.0, float(n))
+
+
+def _absorb_unused(groups: np.ndarray, segments: list[slice]) -> np.ndarray:
+    """Give each run of frames in neither set the label of the set it follows.
+
+    A run at the start of a trajectory takes the label of the set it precedes;
+    a trajectory with no train or test frame keeps its own label. Strided or
+    sparse sets then centre their unused frames with the region they lie in,
+    so a level difference between the train and test regions is removed
+    rather than left in the unused frames.
+    """
+    out = groups.copy()
+    for s in segments:
+        labels = groups[s]
+        used = labels != UNUSED
+        if not used.any():
+            continue
+        position = np.where(used, np.arange(len(labels)), -1)
+        last = np.maximum.accumulate(position)
+        first = int(np.flatnonzero(used)[0])
+        out[s] = np.where(last >= 0, labels[np.maximum(last, 0)], labels[first])
+    return out
+
+
+def _indicator_sizes(
+    x: np.ndarray,
+    traj_ids: np.ndarray,
+    groups: np.ndarray,
+    used: np.ndarray,
+    idx_sets: list[np.ndarray],
+    segments: list[slice],
+) -> list[np.ndarray]:
+    """Effective sizes of each set judged by the indicators 1{x <= u} instead of x.
+
+    The KS statistic is built from these indicators, and they can stay
+    correlated longer than x itself: when a slow change of state moves the
+    spread or the shape rather than the mean, or when heavy tails let fast
+    large excursions carry the variance. For each feature, indicators at the
+    0.1, 0.25, 0.5, 0.75 and 0.9 quantiles of the train and test frames are
+    analysed like x, and each set's smallest effective size is returned.
+    """
+    n_frames, n_features = x.shape
+    sizes = [np.full(n_features, np.inf) for _ in idx_sets]
+    for j in range(n_features):
+        cuts = np.unique(np.quantile(x[used, j], INDICATOR_QUANTILES))
+        indicators = (x[:, j][:, None] <= cuts[None, :]).astype(float)
+        est = _estimate_tau(indicators, traj_ids, groups)
+        if est.zero.all():
+            continue
+        for i, idx in enumerate(idx_sets):
+            per_cut = _effective_sizes(idx, segments, n_frames, est)[~est.zero]
+            sizes[i][j] = per_cut.min()
+    return sizes
 
 
 @dataclass(frozen=True)
@@ -705,23 +894,30 @@ def validate_split(
     The report names the limiting feature and gives the reason it failed.
 
     tau_int is estimated per feature as in ``integrated_autocorrelation_time``
-    (Geyer's estimator with the block-average cross-check), from all frames
-    of ``x``, but with every frame centred on the mean of its own set: train,
-    test, or neither. A mean shift between train and test therefore shows up
-    in the shift check rather than as a long correlation time, and the lag
-    structure is measured at every lag, however the sets interleave.
+    (Geyer's estimator with its checks), from all frames of ``x``, but with
+    every frame centred on the mean of its own set. Frames in neither set are
+    centred with the set they follow in their trajectory (the set they
+    precede, at a trajectory's start). A mean shift between train and test
+    therefore shows up in the shift check rather than as a long correlation
+    time, and the lag structure is measured at every lag, however the sets
+    interleave. On short data this centring biases tau_int a little low
+    (about 7% for one trajectory 75 tau_int long), so use a ``gap_factor`` of
+    4 or more for short single trajectories.
 
     Two checks are made:
 
     Leakage
         A feature can set the leakage window only if it is autocorrelated:
-        a Ljung-Box test on its first 10 autocorrelations must reject
-        independence at ``alpha / n_features``. Among those features, the one
-        with the largest tau_int sets ``window = round(gap_factor * (tau -
-        1/2))``; ``tau - 1/2`` is the summed autocorrelation, 0 for
-        uncorrelated data. No test frame may have a train frame within
-        ``window`` frames in the same trajectory. The limiting feature is
-        that slowest autocorrelated feature.
+        a Ljung-Box test on the first 10 autocorrelations of its normal
+        scores must reject independence at ``alpha / n_features``. A feature
+        whose variance sits in fewer than 50 frames (rare events) cannot be
+        tested reliably and does not set the window; a warning says so.
+        Among the autocorrelated features, the one with the largest tau_int
+        sets ``window = round(gap_factor * (tau - 1/2))``; ``tau - 1/2`` is
+        the summed autocorrelation, 0 for uncorrelated data. No test frame
+        may have a train frame within ``window`` frames in the same
+        trajectory. The limiting feature is that slowest autocorrelated
+        feature.
 
     Distribution shift
         The train and test distributions of every feature are compared with
@@ -729,9 +925,12 @@ def validate_split(
         set's effective sample size in place of its frame count:
         n^2 / (n + 2 sum_k P(k) rho(k)), with P(k) the number of the set's
         frame pairs k apart; for a contiguous block this is n / (2 tau_int).
-        The split fails if any p-value is below ``alpha / n_features``. The
-        limiting feature is the one with the smallest p-value. The check is
-        conservative, and weak for discrete features, whose ties make the KS
+        The same size is computed for the indicators 1{x <= u} at the 0.1,
+        0.25, 0.5, 0.75 and 0.9 quantiles, from which the KS statistic is
+        built, and each set uses the smallest. The split fails if any p-value
+        is below ``alpha / n_features``. The limiting feature is the one with
+        the smallest p-value. The check is conservative for Gaussian-like
+        features and much weaker for discrete ones, whose ties make the KS
         test conservative too.
 
     Parameters
@@ -779,9 +978,10 @@ def validate_split(
 
     traj_ids = as_traj_ids(traj_ids, n_frames)
     segments = runs(traj_ids)
-    groups = np.full(n_frames, 2)
+    groups = np.full(n_frames, UNUSED)
     groups[train_idx] = 0
     groups[test_idx] = 1
+    groups = _absorb_unused(groups, segments)
     est = _estimate_tau(x, traj_ids, groups)
 
     used = np.concatenate([train_idx, test_idx])
@@ -804,10 +1004,20 @@ def validate_split(
     active = varying & ~est.zero
     est.zero = ~active
     _warn_unreliable(est, feature_names, stacklevel=2)
-
-    ac_pvalue = _autocorrelation_pvalue(est, n_frames)
+    ac_pvalue, participation = _autocorrelation_test(x, traj_ids, groups)
     threshold = alpha / n_features
-    autocorrelated = active & (ac_pvalue < threshold)
+    testable = participation >= MIN_PARTICIPATION
+    untestable = active & ~testable
+    if untestable.any():
+        names = list_some(feature_names[j] for j in np.flatnonzero(untestable))
+        warnings.warn(
+            f"the variance of feature(s) {names} sits in fewer than {MIN_PARTICIPATION} "
+            "frames (rare events), too few to test for autocorrelation reliably; they were "
+            "not used to set the leakage window",
+            DiagnosticWarning,
+            stacklevel=2,
+        )
+    autocorrelated = active & testable & (ac_pvalue < threshold)
     # tau_int = 0.25 halves the variance of a mean compared with independent
     # frames: clearly anticorrelated, not noise around 0.5.
     anticorrelated = autocorrelated & (tau < 0.25)
@@ -840,11 +1050,19 @@ def validate_split(
             f"'{limiting}' (tau_int = {tau[slowest]:.1f} frames)"
         )
 
-    # Distribution shift: KS test with each set's effective sample size.
+    # Distribution shift: KS test with each set's effective sample size, the
+    # smaller of the sizes implied by x and by its quantile indicators.
     statistic = np.zeros(n_features)
     pvalue = np.ones(n_features)
     n_train = _effective_sizes(train_idx, segments, n_frames, est)
     n_test = _effective_sizes(test_idx, segments, n_frames, est)
+    columns = np.flatnonzero(active)
+    if columns.size:
+        ind_train, ind_test = _indicator_sizes(
+            x[:, columns], traj_ids, groups, used, [train_idx, test_idx], segments
+        )
+        n_train[columns] = np.minimum(n_train[columns], ind_train)
+        n_test[columns] = np.minimum(n_test[columns], ind_test)
     for j in np.flatnonzero(varying):
         statistic[j] = ks_2samp(x[train_idx, j], x[test_idx, j]).statistic
         if within_constant[j]:
@@ -853,6 +1071,8 @@ def validate_split(
             n_tr, n_te = n_train[j], n_test[j]
         scale = np.sqrt(n_tr * n_te / (n_tr + n_te))
         pvalue[j] = kstwobign.sf(statistic[j] * scale)
+    # A p-value that could not be computed must never let a split pass.
+    pvalue = np.where(np.isfinite(pvalue), pvalue, 0.0)
     worst = int(np.argmin(pvalue))
     if pvalue[worst] < threshold:
         if limiting is None:

@@ -21,6 +21,7 @@ from md_split_diagnostics import (  # noqa: E402
     DiagnosticWarning,
     blocked_split,
     integrated_autocorrelation_time,
+    load_alanine_dipeptide,
     random_split,
     split_test,
     validate_split,
@@ -90,7 +91,8 @@ def oscillation():
     )
     print("| vibration damping r | slow tau | slow share | exact | Geyer's sum alone | default |")
     print("| --- | --- | --- | --- | --- | --- |")
-    for r, slow_phi, slow_w in ((0.9, 0.995, 0.1), (0.9, 0.98, 0.3), (0.7, 0.995, 0.1)):
+    cases = ((0.9, 0.995, 0.1), (0.9, 0.98, 0.3), (0.7, 0.995, 0.1), (0.8, 0.98, 0.3))
+    for r, slow_phi, slow_w in cases:
         a1, a2 = 2 * r * np.cos(2 * np.pi / 10), -(r**2)
         exact = (1 - slow_w) * ar2_tau_int(a1, a2) + slow_w * ar1_tau(slow_phi)
         raw, default = [], []
@@ -179,16 +181,43 @@ def sparse_sets():
 
 def independent_frames():
     print("### Random splits of independent frames: share failed over 200 repeats\n")
-    print("| frames | features | failed | of which on leakage |")
+    print("| features | frames | failed | of which on leakage |")
     print("| --- | --- | --- | --- |")
-    for n, p in ((1000, 1), (1000, 10), (1000, 50), (2000, 50), (5000, 50)):
+    kinds = (
+        ("1 Gaussian", 1000, lambda g, n: g.normal(size=(n, 1))),
+        ("10 Gaussian", 1000, lambda g, n: g.normal(size=(n, 10))),
+        ("50 Gaussian", 1000, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 2000, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 5000, lambda g, n: g.normal(size=(n, 50))),
+        ("50 lognormal (sigma 2)", 1000, lambda g, n: g.lognormal(0, 2, (n, 50))),
+        ("10 binary, 0.5% ones", 1000, lambda g, n: (g.random((n, 10)) < 0.005) * 1.0),
+        ("50 binary, 1% ones", 1000, lambda g, n: (g.random((n, 50)) < 0.01) * 1.0),
+    )
+    for label, n, make in kinds:
         failed = leak = 0
         for s in range(200):
-            x = np.random.default_rng(10_000 + s).normal(size=(n, p))
+            x = make(np.random.default_rng(10_000 + s), n)
             report = validate_split(x, *random_split(n, 0.2, seed=20_000 + s))
             failed += not report.passed
             leak += report.adjacent_fraction > 0
-        print(f"| {n} | {p} | {failed / 200:.1%} | {leak / 200:.1%} |")
+        print(f"| {label} | {n} | {failed / 200:.1%} | {leak / 200:.1%} |")
+    print()
+
+
+def alanine():
+    try:
+        ds = load_alanine_dipeptide("data")
+    except ImportError:
+        print("(alanine dipeptide skipped: needs the examples extra)\n")
+        return
+    j = ds.feature_names.index("cos_phi")
+    geyer = tau(ds.X, traj_ids=ds.traj_ids)[j]
+    sokal = tau(ds.X, traj_ids=ds.traj_ids, method="sokal", check_blocks=False)[j]
+    checked = tau(ds.X, traj_ids=ds.traj_ids, method="sokal")[j]
+    print("### Alanine dipeptide cos_phi, 750,000 frames in 3 trajectories\n")
+    print("| default (Geyer) | Sokal's window alone | Sokal + block check |")
+    print("| --- | --- | --- |")
+    print(f"| {geyer:.1f} | {sokal:.1f} | {checked:.1f} |")
     print()
 
 
@@ -202,3 +231,4 @@ if __name__ == "__main__":
     shift_check()
     sparse_sets()
     independent_frames()
+    alanine()

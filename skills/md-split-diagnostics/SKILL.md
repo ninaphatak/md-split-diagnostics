@@ -47,9 +47,11 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 ## Limitations
 
 - tau_int is only trustworthy when the trajectories are much longer than tau_int. The package raises a `DiagnosticWarning` when more than 2% of the frames lie within one tau_int of the start of their trajectory (for one trajectory, shorter than 50 tau_int); pass it on to the user and call tau_int a lower bound. A process slower than the trajectories cannot be detected from them.
-- A `DiagnosticWarning` about block averaging means the autocorrelation oscillates (for example, frames resolve vibrations) and the block-average tau_int was used; mention it.
+- A `DiagnosticWarning` about block averaging, or about an autocorrelation that "dips and recovers", means the correlation oscillates (for example, frames resolve vibrations) or Sokal's window closed early, and a corrected tau_int was used; mention it.
+- A `DiagnosticWarning` that a feature's variance sits in too few frames means a rare-event feature could not be tested for autocorrelation and did not set the leakage window; say so.
+- No warning is not a guarantee: a slow motion with a small share of the variance can be underestimated without one.
 - Bad input (NaN, interleaved `traj_ids`, out-of-range indices) raises `ValueError` with a fix in the message; relay the fix rather than working around it.
-- The distribution-shift check in `validate_split` is conservative: with slow features it can miss moderate shifts. A pass means "no evidence of a shift". See docs/validation.md.
+- The distribution-shift check in `validate_split` is conservative for Gaussian-like features and much weaker for discrete ones (a binary feature going from 1% to 2% can be missed); with slow features it can miss moderate shifts. A pass means "no evidence of a shift". See docs/validation.md.
 - `blocked_split` always puts the test block at the end of each trajectory.
 - p-values from `split_test` and `drift_test` treat frames as independent and are too small on correlated data; treat them as relative. `validate_split` corrects for this.
 - No command-line entry point; use the Python API.

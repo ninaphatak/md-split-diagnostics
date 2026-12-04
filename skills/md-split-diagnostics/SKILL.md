@@ -48,8 +48,8 @@ pip install git+https://github.com/ninaphatak/md-split-diagnostics
 
 - tau_int is only trustworthy when the trajectories are much longer than tau_int. The package raises a `DiagnosticWarning` when more than 2% of the frames lie within one tau_int of the start of their trajectory (for one trajectory, shorter than 50 tau_int); pass it on to the user and call tau_int a lower bound. A process slower than the trajectories cannot be detected from them.
 - A `DiagnosticWarning` about block averaging, or about an autocorrelation that "dips and recovers", means the correlation oscillates (for example, frames resolve vibrations) or Sokal's window closed early, and a corrected tau_int was used; mention it.
-- A `DiagnosticWarning` that a feature's variance sits in too few frames means a rare-event feature could not be tested for autocorrelation and did not set the leakage window; say so.
-- No warning is not a guarantee: a slow motion with a small share of the variance can be underestimated without one.
+- No warning is not a guarantee: a slow motion with a small share of the variance can be half its true value or less without one.
+- When a leakage failure says a feature's rank scores (or their size) stay correlated longer than its tau_int, the feature is anticorrelated, oscillating or switches its spread; neighbouring frames still predict each other, so the window is real.
 - Bad input (NaN, interleaved `traj_ids`, out-of-range indices) raises `ValueError` with a fix in the message; relay the fix rather than working around it.
 - The distribution-shift check in `validate_split` is conservative for Gaussian-like features and much weaker for discrete ones (a binary feature going from 1% to 2% can be missed); with slow features it can miss moderate shifts. A pass means "no evidence of a shift". See docs/validation.md.
 - `blocked_split` always puts the test block at the end of each trajectory.

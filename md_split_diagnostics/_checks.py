@@ -52,9 +52,12 @@ def _as_whole_numbers(arr: np.ndarray, name: str, what: str) -> np.ndarray:
     if np.issubdtype(arr.dtype, np.complexfloating):
         raise ValueError(f"{name} must be {what}, got complex values")
     flat = arr.ravel()
+    # A float holds whole numbers exactly only up to 2**(mantissa bits + 1),
+    # 2**24 for float32; capped at 2**53 so the cast to int64 cannot overflow.
+    limit = min(2.0 ** (np.finfo(arr.dtype).nmant + 1), _EXACT_FLOAT_INT)
     for bad, problem in (
         (~np.isfinite(flat), "NaN or infinite"),
-        (np.abs(flat) >= _EXACT_FLOAT_INT, "too large to hold exactly as floats"),
+        (np.abs(flat) >= limit, f"too large to hold exactly as {arr.dtype} (|x| >= {limit:.0f})"),
         (flat != np.round(flat), "not whole numbers"),
     ):
         bad = bad & np.isfinite(flat) if problem != "NaN or infinite" else bad

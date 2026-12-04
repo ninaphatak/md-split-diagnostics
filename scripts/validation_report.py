@@ -1,10 +1,11 @@
 """Regenerate the tables in docs/validation.md.
 
-    pip install -e ".[validation]"
+    pip install -e ".[validation,examples]"
     python scripts/validation_report.py
 
-Takes a few minutes. Every number comes from synthetic data with a known
-answer, so the results do not depend on any downloaded data set.
+Takes a few minutes. Every table uses synthetic data with a known answer,
+except the last, which needs the alanine dipeptide data in ./data (from
+scripts/alanine_dipeptide_demo.py) and is skipped when they are missing.
 """
 
 import logging
@@ -26,6 +27,7 @@ from md_split_diagnostics import (  # noqa: E402
     split_test,
     validate_split,
 )
+from md_split_diagnostics.data import ALANINE_FILE  # noqa: E402
 
 
 def tau(x, **kwargs):
@@ -189,9 +191,12 @@ def independent_frames():
         ("50 Gaussian", 1000, lambda g, n: g.normal(size=(n, 50))),
         ("50 Gaussian", 2000, lambda g, n: g.normal(size=(n, 50))),
         ("50 Gaussian", 5000, lambda g, n: g.normal(size=(n, 50))),
+        ("50 Gaussian", 150, lambda g, n: g.normal(size=(n, 50))),
         ("50 lognormal (sigma 2)", 1000, lambda g, n: g.lognormal(0, 2, (n, 50))),
         ("10 binary, 0.5% ones", 1000, lambda g, n: (g.random((n, 10)) < 0.005) * 1.0),
         ("50 binary, 1% ones", 1000, lambda g, n: (g.random((n, 50)) < 0.01) * 1.0),
+        ("50 binary, 5.5% ones", 1000, lambda g, n: (g.random((n, 50)) < 0.055) * 1.0),
+        ("20 Poisson counts (mean 0.5)", 1000, lambda g, n: g.poisson(0.5, (n, 20)) * 1.0),
     )
     for label, n, make in kinds:
         failed = leak = 0
@@ -205,10 +210,13 @@ def independent_frames():
 
 
 def alanine():
+    if not (Path("data") / ALANINE_FILE).exists():
+        print("(alanine dipeptide skipped: run scripts/alanine_dipeptide_demo.py first)\n")
+        return
     try:
         ds = load_alanine_dipeptide("data")
-    except ImportError:
-        print("(alanine dipeptide skipped: needs the examples extra)\n")
+    except Exception as err:  # noqa: BLE001 - any failure here only skips the table
+        print(f"(alanine dipeptide skipped: {err})\n")
         return
     j = ds.feature_names.index("cos_phi")
     geyer = tau(ds.X, traj_ids=ds.traj_ids)[j]

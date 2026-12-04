@@ -69,6 +69,7 @@ def blocked_split(
     if gap < 0:
         raise ValueError(f"gap must be >= 0, got {gap}")
 
+    single = traj_ids is None
     traj_ids = as_traj_ids(traj_ids, n_frames)
 
     train_indices = []
@@ -77,8 +78,11 @@ def blocked_split(
         try:
             train_idx, test_idx = _blocked_one(run.stop - run.start, test_frac, gap)
         except ValueError as err:
+            if single:
+                raise
             raise ValueError(
-                f"trajectory {traj_ids[run.start]} (frames {run.start} to {run.stop - 1}): {err}"
+                f"trajectory {traj_ids[run.start]} (frames {run.start} to {run.stop - 1}): "
+                f"{err}; or leave it out"
             ) from None
         train_indices.append(train_idx + run.start)
         test_indices.append(test_idx + run.start)
@@ -93,13 +97,18 @@ def _blocked_one(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Blocked split of one trajectory, as frame offsets from its first frame."""
     n_test = int(round(n_frames * test_frac))
-    train_idx = np.arange(0, n_frames - n_test - int(np.ceil(gap)))
-    test_idx = np.arange(n_frames - n_test, n_frames)
-
-    if train_idx.size == 0 or test_idx.size == 0:
+    n_gap = int(np.ceil(gap))
+    if n_test == 0:
         raise ValueError(
-            f"its {n_frames} frames are too few for test_frac={test_frac} and gap={gap}; "
-            "leave it out, or lower test_frac or gap"
+            f"{n_frames} frames are too few for test_frac={test_frac}: it rounds to 0 test "
+            f"frames; raise test_frac above {0.5 / n_frames:.3g}"
         )
-
+    train_idx = np.arange(0, n_frames - n_test - n_gap)
+    test_idx = np.arange(n_frames - n_test, n_frames)
+    if train_idx.size == 0:
+        raise ValueError(
+            f"{n_frames} frames are too few for test_frac={test_frac} and gap={gap}: "
+            f"{n_test} test and {n_gap} gap frames leave no training frames; lower test_frac "
+            "or gap"
+        )
     return train_idx, test_idx

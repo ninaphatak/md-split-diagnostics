@@ -277,12 +277,15 @@ def test_warnings_point_at_the_caller():
     assert caught and caught[0].filename == __file__
 
 
-def test_anticorrelated_feature_warns_and_tau_is_not_negative():
+def test_anticorrelated_feature_is_caught_and_tau_is_positive():
+    # tau_int of x is about 0.03, so it alone sets no window, but the size of
+    # its rank scores stays correlated and does.
     x = ar1(-0.9, 20_000, seed=10)
     tau = integrated_autocorrelation_time(x, method="sokal")[0]
-    assert tau >= 0
-    with pytest.warns(DiagnosticWarning, match="anticorrelated"):
-        validate_split(x, *random_split(20_000, 0.2, seed=0))
+    assert tau > 0  # floored at 1 / (2 log10 n), so error bars are never zero
+    report = validate_split(x, *random_split(20_000, 0.2, seed=0))
+    assert not report.passed and report.window > 5
+    assert validate_split(x, *blocked_split(20_000, 0.2, gap=100)).passed
 
 
 # --- Second review: problems found in the first round of fixes ---
@@ -431,3 +434,156 @@ def test_sokal_block_warning_blames_the_window():
     x = np.sqrt(0.9) * ar1(0.5, n, seed=5) + np.sqrt(0.1) * ar1(0.995, n, seed=1005)
     with pytest.warns(DiagnosticWarning, match="window closed"):
         integrated_autocorrelation_time(x, method="sokal")
+
+
+# --- Third review: problems found in the second round of fixes ---
+
+
+@pytest.mark.parametrize(
+    "lengths, phis",
+    [([100], (0.95, 0.95, 0.95)), ([60, 60], (0.99, 0.95, 0.9))],
+    ids=["100 frames", "two trajectories of 60"],
+)
+def test_short_continuous_data_still_gets_a_leakage_window(lengths, phis):
+    # A participation-ratio cut excluded every continuous feature below about
+    # 145 frames, so leaky random splits of short data passed.
+    n = sum(lengths)
+    x = np.column_stack(
+        [np.concatenate([ar1(phi, m, seed=10 * j + t) for t, m in enumerate(lengths)])
+         for j, phi in enumerate(phis)]
+    )
+    traj_ids = np.repeat(np.arange(len(lengths)), lengths)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DiagnosticWarning)  # short data warn, as they should
+        report = validate_split(x, *random_split(n, 0.2, seed=0), traj_ids=traj_ids)
+    assert not report.passed and report.window > 0
+
+
+def test_persistent_rare_contacts_set_a_window():
+    # 20 contact flags, each on for one or two stretches of 10-19 frames in
+    # 2000: rare, but strongly persistent. A random split leaks.
+    rng = np.random.default_rng(0)
+    n = 2000
+    x = np.zeros((n, 20))
+    for j in range(20):
+        for _ in range(rng.integers(1, 3)):
+            start = rng.integers(0, n - 20)
+            x[start : start + rng.integers(10, 20), j] = 1.0
+    report = validate_split(x, *random_split(n, 0.2, seed=1))
+    assert not report.passed and report.window > 0
+
+
+def test_independent_binary_features_with_tens_of_events_need_no_gap():
+    # About 55 events each: above any rare-event cut, where the chi-squared
+    # test still rejected 3-32 times too often.
+    leaks = 0
+    for s in range(50):
+        x = (np.random.default_rng(80_000 + s).random((1000, 50)) < 0.055) * 1.0
+        report = validate_split(x, *random_split(1000, 0.2, seed=s))
+        leaks += report.adjacent_fraction > 0
+    assert leaks <= 2
+
+
+def test_level_change_inside_a_long_gap_is_reported_as_a_shift():
+    # Gap frames used to be centred with the train set, so a step inside the
+    # gap looked like slow correlation and a real shift passed (46 of 50).
+    for seed in range(5):
+        x = ar1(0.9, 20_000, seed=seed)
+        train, test = blocked_split(20_000, 0.2, gap=4000)
+        x[train.max() + 1 :] += 1.0
+        report = validate_split(x, train, test)
+        assert not report.passed
+        assert "distributions of 'f0' differ" in report.reason
+
+
+def test_frames_before_the_split_do_not_inflate_tau():
+    # The first 2000 frames of each trajectory (an equilibration transient)
+    # are left out of both sets; they must not change tau_int.
+    n_traj, m, skip = 5, 20_000, 2000
+    t = np.arange(m)
+    x = np.concatenate(
+        [ar1(0.95, m, seed=s)[:, 0] - 3.0 * np.exp(-t / 300.0) for s in range(n_traj)]
+    )
+    traj_ids = np.repeat(np.arange(n_traj), m)
+    keep = np.tile(t >= skip, n_traj)
+    rows = np.flatnonzero(keep)
+    train_k, test_k = blocked_split(len(rows), 0.2, gap=88, traj_ids=traj_ids[rows])
+    report = validate_split(x, rows[train_k], rows[test_k], traj_ids=traj_ids)
+    assert report.tau_int[0] < 1.2 * ar1_tau_int(0.95)
+    assert report.passed
+
+
+def test_an_extreme_fill_trajectory_left_out_of_both_sets_changes_nothing():
+    rng = np.random.default_rng(0)
+    x = np.concatenate([rng.normal(size=2000), np.full(300, 1e300)])
+    traj_ids = np.repeat([0, 1, 2], [1000, 1000, 300])
+    train, test = blocked_split(2000, 0.2, gap=0, traj_ids=traj_ids[:2000])
+    x[test] += 1.0
+    report = validate_split(x, train, test, traj_ids=traj_ids)
+    assert not report.passed
+    smooth = np.concatenate([ar1(0.9, 2000, seed=1)[:, 0], np.full(300, 1e300)])
+    validate_split(smooth, *random_split(2000, 0.2, seed=0), traj_ids=traj_ids)  # no crash
+
+
+def test_a_constant_extreme_test_set_fails_instead_of_crashing():
+    x = ar1(0.9, 5000, seed=2)[:, 0]
+    train, test = blocked_split(5000, 0.2, gap=100)
+    x[test] = 1e200
+    assert not validate_split(x, train, test).passed
+
+
+def test_end_loss_message_names_equal_lengths_correctly():
+    # 100 trajectories of exactly 2000 frames with a slow, low-variance tail.
+    for seed in range(12):
+        x = np.concatenate(
+            [np.sqrt(0.9) * ar1(0.5, 2000, seed=1000 * seed + s)
+             + np.sqrt(0.1) * ar1(0.995, 2000, seed=1000 * seed + 500 + s) for s in range(100)]
+        )
+        traj_ids = np.repeat(np.arange(100), 2000)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DiagnosticWarning)
+            integrated_autocorrelation_time(x, traj_ids)
+        texts = [str(w.message) for w in caught if "ends of" in str(w.message)]
+        if texts:
+            assert "the 2000-frame trajectories" in texts[0]
+            assert "next to longer ones" not in texts[0]
+            return
+    pytest.skip("no seed tripped the end-loss rule")
+
+
+def test_blocked_split_advice_matches_the_problem():
+    with pytest.raises(ValueError, match="raise test_frac") as caught:
+        blocked_split(4, 0.1)
+    assert "trajectory 0" not in str(caught.value)
+    with pytest.raises(ValueError, match="lower test_frac or gap"):
+        blocked_split(10, 0.2, gap=8)
+    with pytest.raises(ValueError, match="trajectory 1"):
+        blocked_split(1004, 0.1, traj_ids=np.repeat([0, 1], [1000, 4]))
+
+
+def test_float_labels_are_checked_against_their_own_precision():
+    labels = np.repeat(np.array([23456788, 23456789], dtype=np.float32), 500)
+    with pytest.raises(ValueError, match="too large to hold exactly"):
+        blocked_split(1000, 0.2, traj_ids=labels)
+    small = np.repeat(np.array([0, 1], dtype=np.float16), 500)
+    blocked_split(1000, 0.2, traj_ids=small)
+
+
+def test_trajectories_of_different_spread_do_not_trip_the_gate():
+    leaks = 0
+    for s in range(30):
+        rng = np.random.default_rng(90_000 + s)
+        sd = np.repeat(np.tile([0.5, 2.0], 5), 100)[:, None]
+        x = rng.normal(size=(1000, 50)) * sd
+        traj_ids = np.repeat(np.arange(10), 100)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DiagnosticWarning)
+            report = validate_split(x, *random_split(1000, 0.2, seed=s), traj_ids=traj_ids)
+        leaks += report.adjacent_fraction > 0
+    assert leaks <= 2
+
+
+def test_docstring_states_the_end_loss_limit():
+    from md_split_diagnostics.diagnostics import MIXED_LOSS_LIMIT
+
+    assert f"{MIXED_LOSS_LIMIT:.0%}" in integrated_autocorrelation_time.__doc__

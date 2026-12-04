@@ -174,17 +174,25 @@ weights `1 - k/b` that block means apply.
 The KS statistic is built from the indicators `1{x <= u}`, and they can stay
 correlated longer than `x` itself: when a slow change of state moves the spread
 or the shape rather than the mean, or when heavy tails let rare large
-excursions carry the variance of `x`. So the same `n_eff` is also computed from
-the indicators at the 0.1, 0.25, 0.5, 0.75 and 0.9 quantiles, and each set uses
-the smallest. A feature whose spread switches slowly between two values, which
-the size from `x` alone flagged in about 78% of stationary splits, now passes
-in 49 of 50.
+excursions carry the variance of `x`. So for any feature that the size from
+`x` would fail, the same `n_eff` is also computed from the indicators at the
+0.1, 0.25, 0.5, 0.75 and 0.9 quantiles, and each set uses the smallest.
+Smaller sizes can only raise the p-value, so features that already pass are
+not re-checked, which saves most of the cost. A feature whose spread switches
+slowly between two values, which the size from `x` alone flagged in about 78%
+of stationary splits, now passes in 49 of 50.
 
-`rho(k)` is estimated from all frames, each centred on the mean of its own set.
-Frames in neither set are centred with the set whose region they lie in (the
-set they follow in their trajectory), so a shift between train and test is not
-mistaken for a long correlation time, whether the sets are contiguous, strided
-or random subsets.
+`rho(k)` is estimated on each trajectory's span from its first to its last
+train or test frame, with each frame centred on the mean of its own set.
+Frames outside that span, such as an equilibration period left out of both
+sets, are not used; a transient there used to inflate `tau_int` and fail
+honest splits. Short runs of frames in neither set (frames skipped by a
+strided or sparse set, or a short gap) are centred with the set they follow,
+so a shift between train and test is not mistaken for a long correlation
+time. A long gap is centred that way too, unless giving it its own mean lowers
+`tau_int` by more than a factor of 1.5: a level change inside a long gap
+otherwise looked like slow correlation and let a real shift pass in 46 of 50
+splits.
 
 Each row below is 300 independent AR(1) trajectories of 20,000 frames, split
 into blocks with a gap of 10 `tau_int`. The test block is then shifted by the
@@ -194,13 +202,13 @@ flagged at alpha = 0.05.
 | tau_int | test block shifted by | validate_split | uncorrected KS (split_test) |
 | --- | --- | --- | --- |
 | 9.5 | 0.0 SD | 0% | 73% |
-| 9.5 | 0.25 SD | 51% | 100% |
+| 9.5 | 0.25 SD | 52% | 100% |
 | 9.5 | 0.5 SD | 100% | 100% |
 | 9.5 | 1.0 SD | 100% | 100% |
 | 99.5 | 0.0 SD | 0% | 99% |
 | 99.5 | 0.25 SD | 1% | 100% |
-| 99.5 | 0.5 SD | 12% | 100% |
-| 99.5 | 1.0 SD | 75% | 100% |
+| 99.5 | 0.5 SD | 14% | 100% |
+| 99.5 | 1.0 SD | 77% | 100% |
 
 Sets that use only every 10th frame (AR(1), `tau_int` 99.5, 50,000 frames, 100
 repeats):
@@ -216,7 +224,7 @@ repeats):
 * For Gaussian-like features the corrected check is **conservative**: it almost
   never flagged a stationary split, below the nominal alpha. The price is power
   when the data hold few independent samples. With `tau_int` = 99.5, the test
-  block holds only about 20 effective samples, so a half-SD shift is caught 12%
+  block holds only about 20 effective samples, so a half-SD shift is caught 14%
   of the time. A passing shift check on a slow feature means "no evidence of a
   shift", not "no shift".
 * **Discrete features** lose much more power, through ties. For a binary
@@ -226,31 +234,52 @@ repeats):
 
 ## 6. The leakage check on independent frames
 
-A feature may set the leakage window only if it is autocorrelated at all: a
-Ljung-Box test on the first 10 autocorrelations of its normal scores (its
-ranks, mapped to a normal distribution) must reject independence at
-`alpha / n_features`. Normal scores keep heavy tails from letting a few frames
-dominate the test. A feature whose variance sits in fewer than 50 frames (its
-participation ratio, about the number of events of a rare binary feature)
-cannot be tested reliably; it does not set the window, and a
-`DiagnosticWarning` says so. Without these steps, noise in `tau_int` gave
+A feature may set the leakage window only if it is autocorrelated at lags
+1..10, at `alpha / n_features`. Without that test, noise in `tau_int` gave
 independent frames a one-frame window often enough that a random split of
 1000 frames with 50 Gaussian features failed 80% of the time, and one with
-rare binary or lognormal features 20-50% of the time. Share of 200 random
-splits of independent frames that failed:
+rare binary or lognormal features 20-50% of the time.
+
+* **Continuous features** are tested with Ljung-Box statistics on their normal
+  scores (ranks within each trajectory, mapped to a normal distribution) and
+  on the size of those scores. Ranks keep heavy tails from letting a few
+  frames dominate; ranking within each trajectory keeps differences of spread
+  between trajectories from looking like autocorrelation.
+* **Discrete features**, whose most common value covers at least half the
+  frames (contact flags, counts), keep their ties after ranking, and a few
+  events then decide a chi-squared statistic. For them the test counts how
+  often frames away from the most common value fall within 10 frames of each
+  other and compares that with random placement: a Poisson tail for clear
+  cases, simulation near the threshold, where pairs that share an event make
+  the count more variable than a Poisson one. Persistent rare events, such as
+  a contact that forms for 10-20 frames once or twice, are caught.
+
+A feature's memory, which sets the window, is the longest of `tau_int` of `x`,
+of its normal scores, and of their size. The size stays correlated for
+anticorrelated or oscillating motion and for a slowly switching spread, whose
+`tau_int` can be near or below 0.5 although neighbouring frames still predict
+each other; random splits of such features now fail, as they should. Share of
+200 random splits of independent frames that failed:
 
 | features | frames | failed | of which on leakage |
 | --- | --- | --- | --- |
 | 1 Gaussian | 1000 | 5.5% | 0.5% |
-| 10 Gaussian | 1000 | 5.0% | 0.5% |
-| 50 Gaussian | 1000 | 3.0% | 0.5% |
-| 50 Gaussian | 2000 | 3.5% | 1.0% |
+| 10 Gaussian | 1000 | 4.5% | 0.0% |
+| 50 Gaussian | 1000 | 3.5% | 1.0% |
+| 50 Gaussian | 2000 | 3.0% | 0.5% |
 | 50 Gaussian | 5000 | 2.0% | 0.0% |
-| 50 lognormal (sigma 2) | 1000 | 2.5% | 0.0% |
-| 10 binary, 0.5% ones | 1000 | 0.0% | 0.0% |
-| 50 binary, 1% ones | 1000 | 0.0% | 0.0% |
+| 50 Gaussian | 150 | 4.5% | 4.0% |
+| 50 lognormal (sigma 2) | 1000 | 4.0% | 1.5% |
+| 10 binary, 0.5% ones | 1000 | 0.5% | 0.5% |
+| 50 binary, 1% ones | 1000 | 2.5% | 2.5% |
+| 50 binary, 5.5% ones | 1000 | 3.0% | 3.0% |
+| 20 Poisson counts (mean 0.5) | 1000 | 2.0% | 2.0% |
 
-The rest are shift-check failures, at or below the nominal alpha of 5%.
+Leakage failures stay at or below the test's level, `alpha` = 5%, which is how
+often some feature passes the test by chance: about 1% or fewer for continuous
+features with 1000 or more frames, a few percent for short data and for
+discrete features, whose chance passes almost always ask for a one-frame gap.
+The other failures are shift-check failures, at or below the nominal alpha.
 
 ## Known limits
 
@@ -258,39 +287,39 @@ The rest are shift-check failures, at or below the nominal alpha of 5%.
   motion slower than the trajectories. `integrated_autocorrelation_time` warns
   (`DiagnosticWarning`) when the trajectory ends cost the sum too much: when
   more than 2% of the frames lie within one `tau_int` of the start of their
-  trajectory (for a single trajectory, shorter than 50 `tau_int`), or when
-  short trajectories next to long ones lose more than 5% of the sum at the lags
-  they cannot reach (noise reaches about 2.5% even when all trajectories have
-  the same length). It also warns when the autocorrelation never decayed to
-  noise, and when a block average used blocks shorter than 10 `tau_int`. The
-  estimate should then be read as a lower bound. The 50 is this package's
-  choice. emcee's default check is stricter: 50 of its own correlation time,
-  which is 100 `tau_int` in this convention.
+  trajectory (for a single trajectory, shorter than 50 `tau_int`), or when the
+  ends cost more than 5% of `tau_int` at the lags summed, compared with one
+  trajectory of all the frames (short trajectories next to long ones, or a slow
+  tail; noise reaches about 2.5% when nothing is lost). It also warns when the
+  autocorrelation never decayed to noise, and when a block average used blocks
+  shorter than 10 `tau_int`. The estimate should then be read as a lower
+  bound. The 50 is this package's choice. emcee's default check is stricter:
+  50 of its own correlation time, which is 100 `tau_int` in this convention.
 * **No warning is not a guarantee.** A slow motion with a small share of the
-  variance can be underestimated by 17-27% on one long trajectory without any
-  warning, because it hardly shows in `tau_int`, and oscillating features need
-  trajectories many times longer than their slowest motion before the block
-  check recovers them.
+  variance hardly shows in `tau_int`, and the estimate can be half of the true
+  value or less without any warning, even on trajectories hundreds of slow
+  time scales long. Oscillating features need trajectories many times longer
+  than their slowest motion before the block check recovers them, and an
+  oscillation whose pairs dip only a little can stay 25-65% low.
 * **The block-average cross-check catches gross misses only.** It replaces the
   sum when it is more than twice as large. Smaller underestimates (like the 30%
   of Sokal's window in section 2) pass unnoticed.
 * **Per-set centring costs a little.** Centring train and test on their own
   means removes a shift between them, but it also biases `tau_int` low on short
-  data: on one trajectory 75 `tau_int` long, `validate_split`'s estimate was
+  data: on one trajectory 50-75 `tau_int` long, `validate_split`'s estimate was
   about 7% below `integrated_autocorrelation_time`'s. For short single
   trajectories, use a `gap_factor` of 4 or more.
-* **Anticorrelated and oscillating features.** `tau_int` can be far below 0.5
-  for a feature whose neighbouring frames are anticorrelated, although
-  neighbours still predict each other, so the leakage window it implies can be
-  too small or zero. `validate_split` warns only when an autocorrelated
-  feature has `tau_int < 0.25`; a damped oscillation with `tau_int` near 0.5
-  is not flagged. For anticorrelated data, Sokal's window returns about 0.
-* **Fluctuation size that differs between trajectories, or switches with a slow
-  state,** can let an uncorrelated feature pass the autocorrelation test, and
-  noise in `tau_int` then sets a window of a frame or two.
-* **The leakage rule is a convention.** Requiring 3 `tau_int` between train and
-  test frames is a judgement, not a theorem. The `gap_factor` argument changes
-  it.
+* **Estimates are floored.** `tau_int` is at least `1 / (2 log10 n)`, as Stan
+  caps its effective sample size at `n log10 n`, so an anticorrelated feature
+  never gets an error bar of zero. For strongly anticorrelated features the
+  floor is above the true value, which makes their error bars conservative.
+  Sokal's window returns about the floor for them.
+* **Spread that switches within a trajectory** can still let an uncorrelated
+  feature pass the autocorrelation test by its size; the window it sets is
+  then justified only if the target depends on that spread.
+* **The leakage rule is a convention.** Requiring 3 memory times between train
+  and test frames is a judgement, not a theorem. The `gap_factor` argument
+  changes it.
 * **A gap of a few `tau_int` can leave a slow motion correlated across it.**
   `tau_int` weights each motion by its share of the variance. In section 2's
   second row, the rule asks for a 62-frame gap, across which the slow motion
